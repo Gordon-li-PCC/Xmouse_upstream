@@ -136,7 +136,13 @@ pub enum ToPlugin {
         video_codecs: Vec<String>,
         audio_codecs: Vec<String>,
     },
-    ListConsoles,
+    /// `extra` carries what the user entered for this plugin and that helps it find consoles:
+    /// `account_id`, and `host` (the console's IP address; empty = forget it). Plugins that
+    /// don't know a key ignore it.
+    ListConsoles {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extra: BTreeMap<String, String>,
+    },
     Pair {
         console_id: String,
         pin: String,
@@ -448,7 +454,11 @@ mod tests {
     #[test]
     fn host_messages_have_the_documented_json_shape() {
         let v = |m: &ToPlugin| serde_json::to_value(m).unwrap();
-        assert_eq!(v(&ToPlugin::ListConsoles), json!({ "type": "list_consoles" }));
+        assert_eq!(v(&ToPlugin::ListConsoles { extra: BTreeMap::new() }), json!({ "type": "list_consoles" }));
+        assert_eq!(
+            v(&ToPlugin::ListConsoles { extra: BTreeMap::from([("host".to_string(), "192.168.1.50".to_string())]) }),
+            json!({ "type": "list_consoles", "extra": { "host": "192.168.1.50" } })
+        );
         assert_eq!(v(&ToPlugin::RequestKeyframe), json!({ "type": "request_keyframe" }));
         assert_eq!(v(&ToPlugin::Stop), json!({ "type": "stop" }));
         assert_eq!(

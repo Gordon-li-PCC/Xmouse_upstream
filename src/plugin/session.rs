@@ -59,6 +59,9 @@ pub struct PluginSessionConfig {
     pub connect_timeout: Duration,
     /// A plugin that hasn't read its input for this long is considered hung.
     pub stall_timeout: Duration,
+    /// PC Play: how long after `connected` the first picture may take. A session that is
+    /// connected but never sends one would otherwise sit there as a black window for ever.
+    pub picture_timeout: Duration,
     pub stats: Arc<PluginStats>,
 }
 
@@ -75,6 +78,7 @@ impl Default for PluginSessionConfig {
             handshake_timeout: super::host::HELLO_TIMEOUT,
             connect_timeout: Duration::from_secs(120),
             stall_timeout: Duration::from_secs(5),
+            picture_timeout: Duration::from_secs(20),
             stats: Arc::new(PluginStats::default()),
         }
     }
@@ -198,6 +202,9 @@ async fn run_inner(
     stats_tick.tick().await;
     let connect_deadline = tokio::time::Instant::now() + cfg.connect_timeout;
     let mut connected = false;
+    // PC Play, connected, and still no picture from the plugin: since when.
+    let mut no_picture: Option<Instant> = None;
+    let mut picture_tick = tokio::time::interval(Duration::from_secs(2));
     // Since when the plugin has not been taking our messages.
     let mut stalled: Option<Instant> = None;
 
@@ -255,6 +262,9 @@ async fn run_inner(
                         StatusPhase::Connecting => shared.set(Phase::Connecting, &or("Connecting…")),
                         StatusPhase::Connected => {
                             connected = true;
+                            if cfg.mode == PlayMode::Pc {
+                                no_picture = Some(Instant::now());
+                            }
                             input_tick.reset();
                             shared.set(Phase::Connected, "Connected");
                         }
@@ -273,6 +283,19 @@ async fn run_inner(
             },
             _ = tokio::time::sleep_until(connect_deadline), if !connected => {
                 bail!("Your {} didn't respond in time.", plugin.platform);
+            }
+            _ = picture_tick.tick(), if no_picture.is_some() => {
+                if cfg.stats.video_units.load(Ordering::Relaxed) > 0 {
+                    no_picture = None;
+                } else if no_picture.is_some_and(|since| since.elapsed() > cfg.picture_timeout) {
+                    bail!(
+                        "Your {} connected but sent no picture. Try again; if it keeps happening, restart the console.",
+                        plugin.platform
+                    );
+                } else {
+                    // The first full picture may have been lost on the way: ask for another.
+                    let _ = proc.send(&ToPlugin::RequestKeyframe);
+                }
             }
             _ = stats_tick.tick() => {
                 let s = &cfg.stats;

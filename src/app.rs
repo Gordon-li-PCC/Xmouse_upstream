@@ -189,6 +189,13 @@ struct Pairing {
     error: Option<String>,
 }
 
+/// The window for typing a plugin console's IP address.
+struct HostEntry {
+    plugin: String,
+    text: String,
+    error: Option<String>,
+}
+
 /// Plugin consoles live in the same console list as Xbox ones, with an id that says which
 /// plugin owns them, so picking, "last console" and --play work unchanged.
 const PLUGIN_PREFIX: &str = "plugin:";
@@ -396,6 +403,8 @@ pub struct XMouseApp {
     plugins: Vec<crate::plugin::PluginInfo>,
     /// The PIN window, while pairing a plugin console.
     pairing: Option<Pairing>,
+    /// The IP address window, while typing a plugin console's address.
+    host_entry: Option<HostEntry>,
     ctx: egui::Context,
     frame_no: u64,
     /// Page transitions.
@@ -530,6 +539,7 @@ impl XMouseApp {
             play_on_start: opts.play,
             plugins,
             pairing: None,
+            host_entry: None,
             ctx: cc.egui_ctx.clone(),
             frame_no: 0,
             nav: Nav::new(),
@@ -647,6 +657,7 @@ impl XMouseApp {
             return;
         }
         let (plugins, bg, ctx) = (self.plugins.clone(), self.bg.clone(), self.ctx.clone());
+        let extras: Vec<_> = plugins.iter().map(|p| self.plugin_extra(&p.id)).collect();
         {
             // One lookup at a time: "Look for consoles again" clicked twice must not start
             // the plugin twice.
@@ -660,8 +671,8 @@ impl XMouseApp {
             let mut list = Vec::new();
             let mut needs_pairing = std::collections::HashSet::new();
             let mut errors = Vec::new();
-            for p in &plugins {
-                match crate::plugin::list_consoles(p) {
+            for (p, extra) in plugins.iter().zip(&extras) {
+                match crate::plugin::list_consoles_with(p, extra) {
                     Ok(consoles) => {
                         for c in consoles {
                             let key = plugin_console_key(&p.id, &c.id);
@@ -806,10 +817,7 @@ impl XMouseApp {
             p.error = None;
             let (cid, pin) = (cid.to_string(), p.pin.trim().to_string());
             // Account IDs the plugin needs (e.g. PSN) travel with the pairing request.
-            let mut extra = std::collections::BTreeMap::new();
-            if let Some(acc) = self.settings.plugin_accounts.get(&info.id) {
-                extra.insert("account_id".to_string(), acc.clone());
-            }
+            let extra = self.plugin_extra(&info.id);
             let (bg, ctx) = (self.bg.clone(), self.ctx.clone());
             self.bg.lock().unwrap().pair_result = None;
             self.rt.spawn_blocking(move || {
@@ -818,6 +826,90 @@ impl XMouseApp {
                 bg.lock().unwrap().pair_result = Some(res);
                 ctx.request_repaint();
             });
+        }
+    }
+
+    /// What you entered for a plugin (account ID, console address). It goes along whenever
+    /// the plugin lists consoles or pairs, so the plugin has it from the first question on.
+    fn plugin_extra(&self, id: &str) -> std::collections::BTreeMap<String, String> {
+        let mut extra = std::collections::BTreeMap::new();
+        if let Some(acc) = self.settings.plugin_accounts.get(id) {
+            // A PSN account ID has several spellings; send the one every plugin version reads.
+            let playstation = self.plugin(id).is_some_and(|p| Self::is_playstation(&p));
+            let acc = match crate::ps::account::normalize_account_id(acc) {
+                Ok(id) if playstation => id,
+                _ => acc.clone(),
+            };
+            extra.insert("account_id".to_string(), acc);
+        }
+        if let Some(host) = self.settings.plugin_hosts.get(id) {
+            extra.insert("host".to_string(), host.clone());
+        }
+        extra
+    }
+
+    fn open_host_entry(&mut self) {
+        if let Some(p) = self.platform_plugin() {
+            let text = self.settings.plugin_hosts.get(&p.id).cloned().unwrap_or_default();
+            self.host_entry = Some(HostEntry { plugin: p.id, text, error: None });
+        }
+    }
+
+    /// The window for typing a plugin console's IP address, for networks where the plugin's
+    /// own search doesn't find the console.
+    fn host_window(&mut self, ctx: &egui::Context) {
+        let Some(h) = self.host_entry.as_mut() else { return };
+        let (mut save, mut cancel) = (false, false);
+        egui::Window::new("Console IP address")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                hint(
+                    ui,
+                    "If your console isn't found by itself, enter its IP address. The console shows \
+                     it in its network settings. Leave it empty to search instead.",
+                );
+                ui.add_space(6.0);
+                let edit = text_field(
+                    ui,
+                    egui::TextEdit::singleline(&mut h.text)
+                        .char_limit(40)
+                        .hint_text("192.168.1.50")
+                        .desired_width(200.0),
+                );
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    save = true;
+                }
+                if let Some(e) = &h.error {
+                    error_text(ui, e);
+                }
+                ui.add_space(space::S);
+                ui.horizontal(|ui| {
+                    if primary(ui, "Save", 120.0).clicked() {
+                        save = true;
+                    }
+                    if secondary(ui, "Cancel", 120.0).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            self.host_entry = None;
+            return;
+        }
+        if save {
+            match crate::ps::account::normalize_host(&h.text) {
+                Ok(host) => {
+                    let id = h.plugin.clone();
+                    self.host_entry = None;
+                    self.settings.plugin_hosts.insert(id, host);
+                    self.save_settings();
+                    self.load_plugin_consoles();
+                }
+                Err(e) => h.error = Some(e),
+            }
         }
     }
 
@@ -1287,12 +1379,18 @@ impl eframe::App for XMouseApp {
             self.toast(m, e);
         }
         self.pairing_window(&ctx);
+        self.host_window(&ctx);
         self.finish_install();
 
         let signed_in = self.bg.lock().unwrap().signed_in;
         let platform = self.platform_plugin();
         let needs_account = platform.as_ref().is_some_and(|p| {
-            Self::is_playstation(p) && !self.settings.plugin_accounts.contains_key(&p.id)
+            // Also when what is stored can't be an account ID (older versions took any text,
+            // and pairing then failed later with no hint at the reason).
+            Self::is_playstation(p)
+                && !self.settings.plugin_accounts.get(&p.id).is_some_and(|a| {
+                    crate::ps::account::normalize_account_id(a).is_ok()
+                })
         });
         if self.session.is_some() {
             self.session_ui(ui, &ctx, frame);
@@ -1693,6 +1791,7 @@ impl XMouseApp {
         let mut pick_console: Option<String> = None;
         let mut wake = false;
         let mut refresh = false;
+        let mut enter_host = false;
         let mut pick_profile: Option<usize> = None;
         let mut pick_mode: Option<PlayMode> = None;
         let mut go: Option<Page> = None;
@@ -1751,6 +1850,9 @@ impl XMouseApp {
                                  turned on, and on the same network as this PC."
                             ),
                         );
+                        if small_link(ui, "Enter the console's IP address").clicked() {
+                            enter_host = true;
+                        }
                     }
                 }
                 (Some(Ok(_)), Some(c)) => {
@@ -1855,6 +1957,9 @@ impl XMouseApp {
 
         if refresh {
             self.load_consoles();
+        }
+        if enter_host {
+            self.open_host_entry();
         }
         if wake {
             if let Some(c) = &selected {
@@ -1983,7 +2088,12 @@ impl XMouseApp {
     fn plugin_account_page(&mut self, ui: &mut Ui) {
         let Some(p) = self.platform_plugin() else { return };
         let key = egui::Id::unique("plugin-account-draft");
-        let mut draft = ui.data(|d| d.get_temp::<String>(key)).unwrap_or_default();
+        // Starts from what is stored, so a sign-in name typed earlier is there to be corrected.
+        let mut draft = ui
+            .data(|d| d.get_temp::<String>(key))
+            .unwrap_or_else(|| self.settings.plugin_accounts.get(&p.id).cloned().unwrap_or_default());
+        let error_key = egui::Id::unique("plugin-account-error");
+        let error = ui.data(|d| d.get_temp::<String>(error_key));
         let mut save = false;
         let mut back = false;
         ui.add_space((ui.available_height() * 0.18).max(20.0));
@@ -1998,12 +2108,13 @@ impl XMouseApp {
             ui.add_space(space::M);
             hint(
                 ui,
-                &format!(
-                    "Pairing a PlayStation needs your PSN account ID. The {} plugin's instructions \
-                     explain where to find it. It stays on this PC.",
-                    p.name
-                ),
+                "Pairing a PlayStation needs your PSN account ID. That is not your sign-in name: \
+                 it is a long number, or 12 characters ending in \"=\". It stays on this PC.",
             );
+            if !p.source.is_empty() && small_link(ui, "How to find your PSN account ID").clicked() {
+                let url = format!("{}#set-the-psn-account-id", p.source);
+                ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+            }
             ui.add_space(space::M);
             let edit = text_field(
                 ui,
@@ -2016,6 +2127,9 @@ impl XMouseApp {
             );
             if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 save = true;
+            }
+            if let Some(e) = &error {
+                error_text(ui, e);
             }
             ui.add_space(space::M);
             ui.horizontal(|ui| {
@@ -2031,12 +2145,22 @@ impl XMouseApp {
         });
         ui.data_mut(|d| d.insert_temp(key, draft.clone()));
         if save && !draft.trim().is_empty() {
-            self.settings
-                .plugin_accounts
-                .insert(p.id.clone(), draft.trim().to_string());
-            self.save_settings();
-            ui.data_mut(|d| d.remove_temp::<String>(key));
-            self.page = Page::Home;
+            // Checked here, where it can still be corrected: a sign-in name would otherwise
+            // only fail much later, at the console, as a pairing error.
+            match crate::ps::account::normalize_account_id(&draft) {
+                Ok(id) => {
+                    self.settings.plugin_accounts.insert(p.id.clone(), id);
+                    self.save_settings();
+                    ui.data_mut(|d| {
+                        d.remove_temp::<String>(key);
+                        d.remove_temp::<String>(error_key);
+                    });
+                    self.page = Page::Home;
+                }
+                Err(e) => {
+                    ui.data_mut(|d| d.insert_temp(error_key, e));
+                }
+            }
         }
         if back {
             self.set_platform("");
@@ -2050,6 +2174,12 @@ impl XMouseApp {
         let mut sign_out = false;
         let mut change_platform = false;
         let mut change_account = false;
+        let mut change_host = false;
+        let host_now = self
+            .platform_plugin()
+            .and_then(|p| self.settings.plugin_hosts.get(&p.id).cloned())
+            .filter(|h| !h.is_empty());
+        let host_title = format!("{} IP address", self.platform_name());
         let xbox = self.platform_plugin().is_none();
         let platform_name = self.platform_name();
         let mut install = false;
@@ -2182,6 +2312,15 @@ impl XMouseApp {
                         |_| {},
                     )
                     .clicked();
+                    change_host = row(
+                        ui,
+                        false,
+                        &host_title,
+                        host_now.as_deref().unwrap_or("For when your console isn't found"),
+                        RowOptions::link(),
+                        |_| {},
+                    )
+                    .clicked();
                 }
             });
         });
@@ -2197,6 +2336,10 @@ impl XMouseApp {
         }
         if change_platform {
             self.set_platform("");
+            return;
+        }
+        if change_host {
+            self.open_host_entry();
             return;
         }
         if change_account {
@@ -4844,11 +4987,14 @@ fn player_window(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         if connected {
-                            "Waiting for the picture…"
+                            "Waiting for the picture…".to_string()
                         } else if plugin_console_ref(&s.console.server_id).is_some() {
-                            "Connecting to your console…"
+                            // What the plugin says it is doing (looking for the console,
+                            // waking it), so a long wait doesn't look like a hang.
+                            let detail = s.shared.status().detail;
+                            if detail.is_empty() { "Connecting to your console…".to_string() } else { detail }
                         } else {
-                            "Connecting to your Xbox…"
+                            "Connecting to your Xbox…".to_string()
                         },
                         body(18.0),
                         Color32::from_gray(170),

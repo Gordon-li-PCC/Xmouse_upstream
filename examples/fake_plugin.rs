@@ -15,7 +15,11 @@
 //! `hang` (never answers hello), `bad-api`, `no-connect` (never reaches "connected"),
 //! `bad-json` (nonsense control messages between good frames), `oversize` (announces a
 //! gigantic frame), `truncate` (stops mid-frame), `exit` (dies mid-session), `stall` (stops
-//! reading its input), `hevc` (labels its video as HEVC).
+//! reading its input), `hevc` (labels its video as HEVC), `no-picture` (connects, then never
+//! sends any video).
+//!
+//! What XMouse sends along with `list_consoles` and `pair` (the `extra` map) is written to
+//! `seen-list.json` and `seen-pair.json` in the plugin's data folder, for tests to look at.
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -137,6 +141,8 @@ fn main() {
                 }));
             }
             "list_consoles" => {
+                let _ = std::fs::create_dir_all(&config_dir);
+                let _ = std::fs::write(config_dir.join("seen-list.json"), msg["extra"].to_string());
                 let paired = config_dir.join("paired").exists();
                 send(&out, json!({ "type": "consoles", "consoles": [{
                     "id": CONSOLE_ID, "name": "Test Console", "model": "Fake",
@@ -144,6 +150,8 @@ fn main() {
                 }] }));
             }
             "pair" => {
+                let _ = std::fs::create_dir_all(&config_dir);
+                let _ = std::fs::write(config_dir.join("seen-pair.json"), msg["extra"].to_string());
                 let ok = msg["console_id"] == CONSOLE_ID && msg["pin"] == PIN;
                 if ok {
                     // Remember the pairing in the folder XMouse gave us, like a real plugin
@@ -253,6 +261,12 @@ fn run_stream(out: Out, live: Arc<Live>, s: StreamSettings) {
     };
     let mut opus = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio).ok();
     send(&out, json!({ "type": "status", "phase": "connected" }));
+    if s.fault == "no-picture" {
+        while !live.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        return;
+    }
 
     let (w, h) = (s.width, s.height);
     let start = Instant::now();

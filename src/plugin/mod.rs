@@ -41,7 +41,7 @@ pub mod manifest;
 pub mod proto;
 pub mod session;
 
-pub use host::{list_consoles, pair, wake, PluginClient, PluginConsole, PluginHello};
+pub use host::{list_consoles, list_consoles_with, pair, wake, PluginClient, PluginConsole, PluginHello};
 pub use install::{install_psnbridge, install_zip, psnbridge_source, PSNBRIDGE_ID, PSNBRIDGE_NAME};
 pub use manifest::{discover, discover_in, plugins_dir, PluginInfo};
 pub use proto::{ConsoleState, API_VERSION};

@@ -346,6 +346,69 @@ async fn a_plugin_that_breaks_the_protocol_or_dies_ends_the_session_with_an_erro
     }
 }
 
+/// Bug report: "the PSN ID doesn't get saved through the app". What the user entered (account
+/// ID, console address) must reach the plugin when it lists consoles, not only when pairing.
+#[test]
+fn what_the_user_entered_reaches_the_plugin_with_list_and_pair() {
+    let install = Install::new("extra", "");
+    let seen = |file: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(install.info.data_dir.join(file)).unwrap()).unwrap()
+    };
+    let extra = BTreeMap::from([
+        ("account_id".to_string(), "ASNFZ4mrze8=".to_string()),
+        ("host".to_string(), "192.168.1.50".to_string()),
+    ]);
+    let consoles = plugin::list_consoles_with(&install.info, &extra).expect("list");
+    assert_eq!(consoles.len(), 1);
+    assert!(consoles[0].needs_pairing);
+    assert_eq!(seen("seen-list.json"), json!({ "account_id": "ASNFZ4mrze8=", "host": "192.168.1.50" }));
+
+    // The plugin's data folder is the one inside its own plugin folder, whatever the
+    // program's working directory is.
+    assert_eq!(install.info.data_dir, install.info.dir.join("data"));
+
+    plugin::pair(&install.info, CONSOLE, "12345678", &extra).expect("pairing");
+    assert_eq!(seen("seen-pair.json"), json!({ "account_id": "ASNFZ4mrze8=", "host": "192.168.1.50" }));
+
+    // Nothing entered: nothing is sent (the message is the one older plugins know).
+    plugin::list_consoles(&install.info).expect("list");
+    assert_eq!(seen("seen-list.json"), Value::Null);
+    // A wrong PIN comes back as the plugin's own words.
+    let install2 = Install::new("extra-pin", "");
+    let error = plugin::pair(&install2.info, CONSOLE, "00000000", &extra).unwrap_err();
+    assert_eq!(format!("{error:#}"), "Wrong PIN");
+}
+
+/// Bug report: "a second window opens and then nothing happens, just a black screen". Whatever
+/// keeps a session from showing a picture must end it with a sentence, never leave it open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_cannot_show_a_picture_ends_with_the_reason() {
+    // The plugin can't start: its own explanation is what the user sees.
+    let unpaired = Install::new("unpaired", "");
+    let error = failing_session(&unpaired, config()).await;
+    assert_eq!(error, "This console is not paired yet.");
+
+    // Connected, but no picture ever arrives.
+    let silent = Install::paired("no-picture", "no-picture");
+    let cfg = PluginSessionConfig { picture_timeout: Duration::from_secs(3), ..config() };
+    let began = Instant::now();
+    let error = failing_session(&silent, cfg).await;
+    assert!(error.contains("sent no picture"), "{error}");
+    assert!(began.elapsed() >= Duration::from_secs(3), "not before the time allowed for the first picture");
+
+    // TV Play never gets a picture, by design: it must not be ended for that.
+    let tv = Install::paired("no-picture-tv", "no-picture");
+    let cfg = PluginSessionConfig { mode: PlayMode::Tv, picture_timeout: Duration::from_secs(1), ..config() };
+    let shared = shared();
+    let task = start(&tv, cfg, &shared);
+    wait_until("connected", 20, || shared.status().phase == Phase::Connected).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(shared.status().phase, Phase::Connected);
+    assert_eq!(shared.status().error, None);
+    shared.stop();
+    tokio::time::timeout(Duration::from_secs(10), task).await.expect("stops").unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plugin_that_hangs_is_given_up_on() {
     // Never answers hello.

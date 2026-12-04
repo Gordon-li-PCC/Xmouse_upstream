@@ -470,7 +470,13 @@ impl PluginClient {
     }
 
     pub fn list_consoles(&mut self) -> Result<Vec<PluginConsole>> {
-        self.send(&ToPlugin::ListConsoles)?;
+        self.list_consoles_with(&BTreeMap::new())
+    }
+
+    /// List consoles, handing the plugin what the user entered for it (see
+    /// [`ToPlugin::ListConsoles`]).
+    pub fn list_consoles_with(&mut self, extra: &BTreeMap<String, String>) -> Result<Vec<PluginConsole>> {
+        self.send(&ToPlugin::ListConsoles { extra: extra.clone() })?;
         let list = self.wait(REQUEST_TIMEOUT, "list its consoles", |m| match m {
             FromPlugin::Consoles { consoles } => Some(consoles),
             _ => None,
@@ -528,6 +534,12 @@ impl Drop for PluginClient {
 /// Start the plugin, ask for its consoles, stop it. Blocks (see [`PluginClient`]).
 pub fn list_consoles(info: &PluginInfo) -> Result<Vec<PluginConsole>> {
     PluginClient::connect(info)?.list_consoles()
+}
+
+/// Like [`list_consoles`], with what the user entered for this plugin (account ID, console
+/// address) sent along. Blocks.
+pub fn list_consoles_with(info: &PluginInfo, extra: &BTreeMap<String, String>) -> Result<Vec<PluginConsole>> {
+    PluginClient::connect(info)?.list_consoles_with(extra)
 }
 
 /// Start the plugin, pair with a console, stop it. Blocks.

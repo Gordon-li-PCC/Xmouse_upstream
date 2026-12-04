@@ -54,6 +54,9 @@ pub struct Settings {
     pub last_console: String,
     pub last_profile: String,
     pub last_mode: PlayMode,
+    /// Console IP addresses typed in for plugins whose search doesn't find the console, by
+    /// plugin id (an empty one means "search again").
+    pub plugin_hosts: std::collections::BTreeMap<String, String>,
     /// Which kind of console you play: "xbox", a plugin's id (e.g. "psnbridge"), or empty
     /// when a plugin is installed and you haven't chosen yet.
     pub console_platform: String,
@@ -94,6 +97,7 @@ impl Default for Settings {
             last_console: String::new(),
             last_profile: "gta-v".into(),
             last_mode: PlayMode::Tv,
+            plugin_hosts: Default::default(),
             console_platform: String::new(),
             plugin_accounts: Default::default(),
             xbox_console_ip: String::new(),
