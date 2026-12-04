@@ -16,6 +16,9 @@ use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice::network_type::NetworkType;
+use webrtc::ice::udp_mux::{UDPMux, UDPMuxDefault, UDPMuxParams};
+use webrtc::ice::udp_network::UDPNetwork;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
@@ -233,6 +236,16 @@ pub struct StreamConfig {
     pub input_hz: u32,
     pub ice_servers: Vec<String>,
     pub connect_timeout: Duration,
+    /// The console's name in the service's list, to recognise it on the home network.
+    pub console_name: String,
+    /// The console's address on the home network as typed into the settings (may be empty).
+    pub console_ip: String,
+    /// Play away from home: also use the console's internet-side addresses and tell it this
+    /// PC's public address. Off = everything stays on the home network.
+    pub away: bool,
+    /// Let the WebRTC library open its own sockets, as XMouse always did, instead of running
+    /// on ours (see `icenet`). The second try when the first didn't get through.
+    pub plain_sockets: bool,
 }
 
 impl Default for StreamConfig {
@@ -247,6 +260,10 @@ impl Default for StreamConfig {
                 "stun:stun1.l.google.com:19302".into(),
             ],
             connect_timeout: Duration::from_secs(45),
+            console_name: String::new(),
+            console_ip: String::new(),
+            away: false,
+            plain_sockets: false,
         }
     }
 }
@@ -271,7 +288,8 @@ impl Signaling for XHomeSignaling {
         self.api.exchange_sdp(&self.session_id, &offer).await
     }
     async fn exchange_ice(&self, local: Vec<IceCandidate>) -> Result<Vec<IceCandidate>> {
-        self.api.exchange_ice(&self.session_id, &local).await
+        // As the console signalled them: which ones are used is decided in `run_connection`.
+        self.api.exchange_ice_raw(&self.session_id, &local).await
     }
     async fn keepalive(&self) -> Result<()> {
         self.api.keepalive(&self.session_id).await
@@ -288,7 +306,27 @@ pub async fn run_session(
     shared: Arc<Shared>,
     repaint: Repaint,
 ) {
-    let result = run_session_inner(&auth, &console_id, cfg, &shared, &repaint).await;
+    let mut result = run_session_inner(&auth, &console_id, cfg.clone(), &shared, &repaint).await;
+    // Away from home the connection depends on things that differ between our own socket
+    // and the library's: ours is IPv4 only, sends from whichever address the system picks,
+    // and finds the public address itself. If that didn't get through, try once more the way
+    // XMouse always connected (IPv6 included), so nobody who could play before is left out.
+    if result.is_err()
+        && cfg.away
+        && !cfg.plain_sockets
+        && own_sockets_wanted()
+        && !shared.stopped()
+        && shared.status().phase == Phase::Connecting
+    {
+        if let Err(e) = &result {
+            log::warn!("first connection attempt failed ({e:#}); trying once more with plain sockets");
+        }
+        let cfg = StreamConfig {
+            plain_sockets: true,
+            ..cfg
+        };
+        result = run_session_inner(&auth, &console_id, cfg, &shared, &repaint).await;
+    }
     if let Err(e) = result {
         if !shared.stopped() {
             shared.fail(format!("{e:#}"));
@@ -347,7 +385,14 @@ async fn run_session_inner(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
-    shared.set(Phase::Connecting, "Connecting over your home network…");
+    shared.set(
+        Phase::Connecting,
+        if cfg.away {
+            "Connecting to your Xbox…"
+        } else {
+            "Connecting over your home network…"
+        },
+    );
     repaint();
     let sig = Arc::new(XHomeSignaling {
         api: api.clone(),
@@ -630,37 +675,136 @@ pub async fn connect<S: Signaling>(
     // small audio packets did. Read with a buffer big enough for any UDP packet on the LAN.
     let mut settings = webrtc::api::setting_engine::SettingEngine::default();
     settings.set_receive_mtu(8192);
+
+    // Our own socket (see `icenet`) where the library's are fragile. If it can't be opened,
+    // the library's still work as they always did.
+    let socket = if own_sockets_wanted() && !cfg.plain_sockets {
+        match crate::icenet::IceSocket::bind() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                log::warn!("could not open the connection socket ({e}); using plain ones");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // The library asks the STUN servers itself only when the sockets are its own; with ours
+    // the public address is looked up here and added to what the console is told.
+    let stun_servers = if cfg.away {
+        cfg.ice_servers.clone()
+    } else {
+        // At home nothing outside the home network is contacted or announced.
+        vec![]
+    };
+    let mut own_candidates = Vec::new();
+    let mut mux = None;
+    if let Some(socket) = socket {
+        if !stun_servers.is_empty() {
+            match socket
+                .public_address(&stun_servers, Duration::from_millis(1200))
+                .await
+            {
+                Some(p) => own_candidates.push(crate::icenet::reflexive_candidate(&p)),
+                None => log::info!("no answer about this PC's public address"),
+            }
+        }
+        // One IPv4 socket: IPv4 addresses only, and only those that exist right now.
+        settings.set_network_types(vec![NetworkType::Udp4]);
+        settings.set_ip_filter(Box::new(crate::icenet::address_usable_now));
+        let m = UDPMuxDefault::new(UDPMuxParams::new(socket));
+        settings.set_udp_network(UDPNetwork::Muxed(m.clone()));
+        mux = Some(m);
+    }
     let api = APIBuilder::new()
         .with_media_engine(m)
         .with_interceptor_registry(registry)
         .with_setting_engine(settings)
         .build();
-    let pc = Arc::new(
-        api.new_peer_connection(RTCConfiguration {
-            ice_servers: if cfg.ice_servers.is_empty() {
+    let pc = api
+        .new_peer_connection(RTCConfiguration {
+            ice_servers: if stun_servers.is_empty() || mux.is_some() {
                 vec![]
             } else {
                 vec![RTCIceServer {
-                    urls: cfg.ice_servers.clone(),
+                    urls: stun_servers,
                     ..Default::default()
                 }]
             },
             ..Default::default()
         })
-        .await?,
-    );
-    let result = run_connection(&pc, sig, &cfg, &shared, &repaint).await;
-    let _ = pc.close().await;
+        .await;
+    let result = match pc {
+        Ok(pc) => {
+            let pc = Arc::new(pc);
+            let result =
+                run_connection(&pc, sig, &cfg, own_candidates, &shared, &repaint).await;
+            let _ = pc.close().await;
+            result
+        }
+        Err(e) => Err(e.into()),
+    };
+    // Also when the peer connection could not even be made: otherwise the sockets and the
+    // task reading them would stay behind for as long as XMouse runs.
+    if let Some(mux) = mux {
+        let _ = mux.close().await;
+    }
     result
+}
+
+/// Whether the connection should run on our own sockets. The failure they prevent is a
+/// Windows one; elsewhere the library's sockets are left alone. `XMOUSE_PLAIN_SOCKETS=1`
+/// switches them off, to compare when chasing a connection problem.
+fn own_sockets_wanted() -> bool {
+    cfg!(windows) && std::env::var_os("XMOUSE_PLAIN_SOCKETS").is_none()
+}
+
+/// The message for a connection that didn't get through. At home it names the two things
+/// that help: the console's address, and the switch for a console that is somewhere else.
+fn unreachable_message(away: bool, timed_out: bool) -> String {
+    let what = if timed_out {
+        "Timed out connecting to your Xbox"
+    } else {
+        "Could not connect to your Xbox"
+    };
+    if away {
+        format!("{what}. Check that the console is on and that both it and this PC are online.")
+    } else {
+        format!(
+            "{what} over your home network. If the console is in the same home, enter its \
+             address under More → Picture and connection → Xbox IP address. If it is somewhere \
+             else, turn on \"Play away from home\" there."
+        )
+    }
 }
 
 async fn run_connection<S: Signaling>(
     pc: &Arc<RTCPeerConnection>,
     sig: Arc<S>,
     cfg: &StreamConfig,
+    own_candidates: Vec<String>,
     shared: &Arc<Shared>,
     repaint: &Repaint,
 ) -> Result<()> {
+    // The console's address on the home network: the one from the settings, or else looked
+    // for by name while the offer is prepared and exchanged below (which takes longer than
+    // the search, so the search costs no time).
+    let typed = match crate::xbox_lan::parse_console_address(&cfg.console_ip) {
+        Ok(ip) => ip,
+        Err(_) => {
+            log::warn!("ignoring the Xbox IP address setting: not a home network address");
+            None
+        }
+    };
+    let search = if typed.is_none() && !cfg.console_name.trim().is_empty() {
+        let name = cfg.console_name.clone();
+        Some(tokio::task::spawn_blocking(move || {
+            crate::xbox_lan::discover(&name, crate::xbox_lan::DISCOVERY_WAIT)
+        }))
+    } else {
+        None
+    };
+
     let dc_init = |protocol: &str, ordered: Option<bool>| RTCDataChannelInit {
         ordered,
         protocol: Some(protocol.into()),
@@ -768,6 +912,10 @@ async fn run_connection<S: Signaling>(
         }
     }
 
+    pc.on_ice_connection_state_change(Box::new(|s| {
+        log::info!("ICE connection: {s}");
+        Box::pin(async {})
+    }));
     {
         let failed = failed.clone();
         pc.on_peer_connection_state_change(Box::new(move |s| {
@@ -829,8 +977,23 @@ async fn run_connection<S: Signaling>(
         .await
         .map(|d| d.sdp)
         .unwrap_or_default();
-    let candidates = local_candidates(&local_sdp);
+    let mut candidates = local_candidates(&local_sdp);
+    // Which networks this PC is on, to tell the console's home addresses from the others.
+    let local_ips = crate::xbox_lan::candidate_ips(&candidates);
+    if !cfg.away {
+        // At home only this PC's own addresses are announced.
+        candidates.retain(|c| c.candidate.contains(" typ host"));
+    }
+    let mid = candidates.first().and_then(|c| c.sdp_mid.clone());
+    candidates.extend(own_candidates.into_iter().map(|candidate| IceCandidate {
+        candidate,
+        sdp_mid: mid.clone().or(Some(json!("0"))),
+        sdp_mline_index: Some(json!(0)),
+    }));
     log::info!("local ICE candidates: {}", candidates.len());
+    for c in &candidates {
+        log::info!("  local candidate: {}", c.candidate);
+    }
 
     let answer = sig
         .exchange_sdp(limit_resolution(
@@ -854,11 +1017,33 @@ async fn run_connection<S: Signaling>(
         );
     }
 
-    let remote = sig
+    let signalled = sig
         .exchange_ice(candidates)
         .await
         .context("ICE exchange failed")?;
+    let lan = match (typed, search) {
+        (Some(ip), _) => Some(ip),
+        (None, Some(search)) => {
+            // Bounded twice over: the search stops by itself, and is not waited for longer.
+            match tokio::time::timeout(crate::xbox_lan::DISCOVERY_WAIT, search).await {
+                Ok(Ok(found)) => found.map(std::net::IpAddr::V4),
+                _ => None,
+            }
+        }
+        (None, None) => None,
+    };
+    let remote = crate::xbox_lan::remote_candidates(signalled, cfg.away, lan, &local_ips);
+    log::info!(
+        "console candidates to try: {} ({})",
+        remote.len(),
+        if cfg.away { "away from home" } else { "home network only" }
+    );
+    if remote.is_empty() {
+        // Nothing on the home network to try: say so now instead of after a long timeout.
+        bail!(unreachable_message(cfg.away, false));
+    }
     for c in &remote {
+        log::info!("  console candidate: {}", c.candidate.trim());
         if let Some(init) = remote_candidate(c) {
             if let Err(e) = pc.add_ice_candidate(init).await {
                 log::warn!("ignoring remote candidate {}: {e}", c.candidate);
@@ -869,8 +1054,8 @@ async fn run_connection<S: Signaling>(
     let mut stop_rx = shared.stop_tx.subscribe();
     tokio::select! {
         _ = handshake_done.notified() => {}
-        _ = failed.notified() => bail!("Could not connect to your Xbox. Check that this PC and the console are on the same network."),
-        _ = tokio::time::sleep(cfg.connect_timeout) => bail!("Timed out connecting to your Xbox. Check that this PC and the console are on the same network."),
+        _ = failed.notified() => bail!(unreachable_message(cfg.away, false)),
+        _ = tokio::time::sleep(cfg.connect_timeout) => bail!(unreachable_message(cfg.away, true)),
         _ = stop_rx.changed() => return Ok(()),
     }
 
@@ -1096,6 +1281,25 @@ pub fn request_keyframe(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_connection_at_home_points_to_the_two_settings_that_help() {
+        for timed_out in [false, true] {
+            let home = unreachable_message(false, timed_out);
+            assert!(home.contains("Xbox IP address") && home.contains("Play away from home"));
+            assert!(!home.contains(char::is_control) && !home.contains("  "));
+            let away = unreachable_message(true, timed_out);
+            assert!(!away.contains("Play away from home"));
+        }
+        assert!(unreachable_message(false, true).starts_with("Timed out"));
+    }
+
+    #[test]
+    fn sessions_stay_on_the_home_network_unless_asked() {
+        let cfg = StreamConfig::default();
+        assert!(!cfg.away && !cfg.plain_sockets);
+        assert!(cfg.console_ip.is_empty() && cfg.console_name.is_empty());
+    }
 
     #[test]
     fn video_queue_keeps_the_newest_few_frames_in_order_with_their_times() {

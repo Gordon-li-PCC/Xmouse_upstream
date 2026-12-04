@@ -5965,6 +5965,7 @@ name = "xmouse"
 version = "1.2.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bytes",
  "cpal",
  "directories",

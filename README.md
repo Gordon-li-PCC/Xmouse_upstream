@@ -42,7 +42,7 @@ One small Windows app. Pick your console, press Play, and its picture and sound 
 
 ### Xbox
 
-1. **On your Xbox**, open *Settings → Devices & connections → Remote features* and turn on remote features. Under *Xbox app preferences*, allow connections from any device. Setting *Power mode* to *Sleep* lets XMouse wake the console for you.
+1. **On your Xbox**, open *Settings → Devices & connections → Remote features* and tick *Enable remote features*. Setting *Power mode* to *Sleep* lets XMouse wake the console for you. If your Xbox still shows *Xbox app preferences* there, allow connections from any device; newer Series X|S consoles no longer have that setting, and nothing needs doing.
 2. **Pick Xbox** and **sign in** with the Microsoft account that's signed in on your Xbox. XMouse shows a short code and a Microsoft sign-in link; enter the code there.
 3. **Pick your console and game**, choose *Picture: On this PC*, and press **Play**.
 4. **Click the picture** to hand the mouse and keyboard to the game. **F8** gives them back.
@@ -58,7 +58,7 @@ XMouse works well on an **Xbox Series S** and great on an **Xbox Series X**: the
 
 > PlayStation support is new and hasn't been tried on a real console yet. If something doesn't work, please [open an issue](https://github.com/thedarkcr0w/xmouse-psnbridge/issues) and say what happened.
 
-Your PC and console should be on the same home network. A wired connection for either one gives the steadiest picture. You can switch consoles at any time under *More → Console type*.
+Your PC and console should be on the same home network (for a console somewhere else, see *Play away from home* under Tips). A wired connection for either one gives the steadiest picture. You can switch consoles at any time under *More → Console type*.
 
 ## Make it yours
 
@@ -126,6 +126,10 @@ Button names are Xbox / PlayStation.
 - **Less input lag on NVIDIA RTX:** turn on *GPU video decoding* (and *RTX Video upscaling*) under *More → Picture and connection*.
 - **One-click play:** start XMouse with `--play` (for example from a desktop shortcut) and it connects straight to your last console in your last mode.
 - **No sharper picture on RTX?** Turn on *Super Resolution* under *Graphics → Video* in the NVIDIA app, and check that *RTX Video upscaling* is *On* under *More → Picture and connection* in XMouse.
+- **Can't connect at home?** XMouse looks for your Xbox on your home network by its name. If that fails, type the console's address into *More → Picture and connection → Xbox IP address*. You find it on the Xbox under *Settings → General → Network settings → Advanced settings*.
+- **Console somewhere else?** XMouse stays on your home network unless you turn on *Play away from home* under *More → Picture and connection*. Turn it on when the PC and the Xbox are on different networks.
+- **Reporting a connection problem?** Turn on *Save a connection log* in the same place, try to connect, and attach `%APPDATA%\XMouse\config\xmouse.log` to your report. Passwords, sign-in tokens and public internet addresses are left out of it.
+- **TV Play: no game sound from the TV or monitor speakers?** The Xbox can treat a remote play connection like a headset. On the Xbox, open *Settings → General → Volume & audio output → Additional options* and turn off *Mute speaker audio when headset attached*.
 - **Picture stutters?** Plug the PC or the console into the router with a cable, and close other heavy downloads on the network.
 - **Smoother motion:** under *More → Picture and connection → PC Play picture*, install and turn on *Frame generation (FSR)* (any modern graphics card) or *Frame generation (DLSS)* (GeForce RTX 40 or 50, with the player window in front). It adds about half a game frame of input lag, and a 60 fps game needs a 120 Hz screen. The key overlay is hidden while it runs.
 

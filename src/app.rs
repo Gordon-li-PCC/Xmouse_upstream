@@ -1009,6 +1009,9 @@ impl XMouseApp {
             },
             high_quality: self.settings.pc_high_quality,
             input_hz: self.settings.input_hz,
+            console_name: console.name.clone(),
+            console_ip: self.settings.xbox_console_ip.clone(),
+            away: self.settings.xbox_away,
             ..Default::default()
         };
         let ctx = self.ctx.clone();
@@ -3545,6 +3548,9 @@ impl XMouseApp {
             pc_sharp_upscale,
             input_hz,
             show_hud,
+            xbox_console_ip,
+            xbox_away,
+            connection_log,
             ..
         } = s;
         columns(ui, |ui, col| {
@@ -3591,6 +3597,43 @@ impl XMouseApp {
                             changed |= switch(ui, show_hud).changed();
                         },
                     );
+                });
+                section(ui, "Xbox connection");
+                group(ui, |ui| {
+                    control_row(
+                        ui,
+                        true,
+                        "Play away from home",
+                        "Off: XMouse connects to your Xbox over your home network only. Turn it on when the console is somewhere else. XMouse then also connects over the internet and tells the console this PC's public address.",
+                        |ui| {
+                            changed |= switch(ui, xbox_away).changed();
+                        },
+                    );
+                    let address_note = match crate::xbox_lan::parse_console_address(xbox_console_ip)
+                    {
+                        Ok(_) => "Only if connecting at home fails. Leave it empty and XMouse looks for the console by its name. You find the address on the Xbox under Settings > General > Network settings > Advanced settings.",
+                        Err(why) => why,
+                    };
+                    control_row(ui, false, "Xbox IP address", address_note, |ui| {
+                        changed |= text_field(
+                            ui,
+                            egui::TextEdit::singleline(xbox_console_ip)
+                                .hint_text("found by name")
+                                .char_limit(45)
+                                .desired_width(150.0),
+                        )
+                        .changed();
+                    });
+                    let log_note = format!(
+                        "For reporting a connection problem. Written to {} while this is on, up to 2 MB. Passwords, sign-in tokens and public internet addresses are left out; addresses on your home network are kept.",
+                        crate::connlog::log_path_hint()
+                    );
+                    control_row(ui, false, "Save a connection log", &log_note, |ui| {
+                        if switch(ui, connection_log).changed() {
+                            changed = true;
+                            crate::connlog::set_file_enabled(*connection_log);
+                        }
+                    });
                 });
                 section(ui, "PC Play picture");
                 group(ui, |ui| {
@@ -5185,11 +5228,11 @@ fn setup_group(ui: &mut Ui) {
             ("Power mode: Sleep", "So XMouse can wake the console."),
             (
                 "Allow connections",
-                "Xbox app preferences: from any device, or from signed-in profiles.",
+                "Only if your Xbox still shows \"Xbox app preferences\": from any device. Newer consoles don't have it.",
             ),
             (
                 "Same home network",
-                "Wired Ethernet gives the lowest delay.",
+                "Wired Ethernet gives the lowest delay. Console somewhere else? Turn on \"Play away from home\" under Picture and connection.",
             ),
         ];
         for (i, (t, s)) in steps.iter().enumerate() {

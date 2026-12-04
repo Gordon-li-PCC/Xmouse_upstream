@@ -3,6 +3,8 @@
 pub mod audio;
 pub mod auth;
 pub mod chime;
+pub mod connlog;
+pub mod icenet;
 pub mod mapper;
 pub mod packet;
 pub mod plugin;
@@ -20,6 +22,7 @@ pub mod framegen;
 pub mod hwdecode;
 #[cfg(windows)]
 pub mod vsr;
+pub mod xbox_lan;
 pub mod xhome;
 
 /// Pick the TLS crypto backend once (several dependencies enable different ones).

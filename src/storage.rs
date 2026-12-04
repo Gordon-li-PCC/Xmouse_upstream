@@ -59,6 +59,13 @@ pub struct Settings {
     pub console_platform: String,
     /// Account IDs that plugins need for pairing (e.g. a PSN account ID), by plugin id.
     pub plugin_accounts: std::collections::BTreeMap<String, String>,
+    /// The Xbox's address on the home network (e.g. 192.168.1.20). Empty = find it by name.
+    pub xbox_console_ip: String,
+    /// Play an Xbox that is not on this PC's network: also try its internet-side addresses
+    /// and tell it this PC's public address. Off = stay on the home network.
+    pub xbox_away: bool,
+    /// Write a connection log file for bug reports (see `connlog`).
+    pub connection_log: bool,
 }
 
 impl Default for Settings {
@@ -89,6 +96,9 @@ impl Default for Settings {
             last_mode: PlayMode::Tv,
             console_platform: String::new(),
             plugin_accounts: Default::default(),
+            xbox_console_ip: String::new(),
+            xbox_away: false,
+            connection_log: false,
         }
     }
 }
@@ -267,6 +277,9 @@ mod tests {
         assert!(!old.pc_smooth_scaling && old.pc_gpu_decode && old.last_mode == PlayMode::Pc);
         assert!(!old.pc_cleanup && !old.pc_sharpen && !old.pc_colour && !old.pc_smooth_motion);
         assert_eq!(old.pc_sharpen_amount, d.pc_sharpen_amount);
+        // The connection settings too: home network only, no address typed in, no log file.
+        assert!(!old.xbox_away && !old.connection_log && old.xbox_console_ip.is_empty());
+        assert!(!d.xbox_away && !d.connection_log && d.xbox_console_ip.is_empty());
         // And they survive a save and load.
         let mut new = old.clone();
         new.pc_smooth_motion = true;

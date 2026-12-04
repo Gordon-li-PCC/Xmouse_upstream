@@ -6,11 +6,12 @@
 use xmouse::app::{Options, XMouseApp};
 
 fn main() -> eframe::Result {
-    env_logger::Builder::from_env(
-        env_logger::Env::default()
-            .default_filter_or("info,webrtc=warn,webrtc_ice=warn,webrtc_sctp=warn"),
-    )
-    .init();
+    // stderr as always; plus the connection log file when the user has switched it on.
+    let config_dir = xmouse::storage::Storage::default_dir();
+    let log_to_file = xmouse::storage::Storage::new(config_dir.clone())
+        .settings()
+        .connection_log;
+    xmouse::connlog::init(&config_dir, log_to_file);
     // Windows wakes timers every ~15.6 ms by default, so a "120 Hz" input loop really ran at
     // ~64 Hz with uneven gaps. Ask for 1 ms resolution for as long as XMouse runs.
     #[cfg(windows)]
