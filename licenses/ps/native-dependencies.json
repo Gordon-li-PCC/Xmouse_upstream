@@ -1,0 +1,28 @@
+{
+  "core": {
+    "repository": "https://github.com/chiaki-ng/chiaki-ng-core",
+    "commit": "d713658fd038078afcac68fa33e5a0094e169de9",
+    "license": "AGPL-3.0",
+    "localModifications": true
+  },
+  "vcpkgCommit": "8d42d865f07c24ce1bede4390e6b023fb5119799",
+  "triplet": "x64-windows-static-md-release",
+  "packages": [
+    {
+      "name": "curl",
+      "version": "8.23.0",
+      "copyrightFile": "curl/copyright.txt"
+    },
+    {
+      "name": "openssl",
+      "version": "3.5.10",
+      "copyrightFile": "openssl/copyright.txt"
+    },
+    {
+      "name": "zlib",
+      "version": "1.4",
+      "copyrightFile": "zlib/copyright.txt"
+    }
+  ],
+  "publicDistribution": "on hold: inherited application and linked core license compatibility unresolved"
+}

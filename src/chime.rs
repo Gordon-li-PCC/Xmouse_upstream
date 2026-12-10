@@ -17,7 +17,7 @@ const VOLUME: f32 = 0.16;
 /// worth showing anyone.
 pub fn play_notification() {
     let _ = std::thread::Builder::new()
-        .name("xmouse-chime".into())
+        .name("xstreampad-chime".into())
         .spawn(|| {
             if let Err(e) = play() {
                 log::debug!("notification sound: {e:#}");

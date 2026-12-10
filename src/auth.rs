@@ -59,6 +59,7 @@ struct Cache {
 
 pub struct Auth {
     file: PathBuf,
+    legacy_file: PathBuf,
     http: reqwest::Client,
     cache: Mutex<Cache>,
 }
@@ -82,11 +83,37 @@ fn parse_xsts(v: &Value) -> Result<Xsts> {
 
 impl Auth {
     pub fn new(file: PathBuf) -> Self {
-        let user = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|s| serde_json::from_str::<UserToken>(&s).ok());
+        let legacy_file = file.clone();
+        let file = file.with_extension("bin");
+        let user = match std::fs::read(&file) {
+            Ok(cipher) => {
+                let token = crate::credential_store::unprotect(&cipher)
+                    .ok()
+                    .and_then(|plain| serde_json::from_slice::<UserToken>(&plain).ok());
+                if token.is_some() { let _ = std::fs::remove_file(&legacy_file); }
+                token
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let legacy = std::fs::read(&legacy_file)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<UserToken>(&bytes).ok());
+                if let Some(token) = legacy.as_ref() {
+                    if Self::write_protected(&file, token).is_ok() {
+                        let _ = std::fs::remove_file(&legacy_file);
+                    } else {
+                        log::warn!("Could not safely migrate the legacy plaintext sign-in; a fresh sign-in is required");
+                    }
+                }
+                legacy.filter(|_| file.is_file())
+            }
+            Err(error) => {
+                log::warn!("Could not read encrypted sign-in: {error}");
+                None
+            }
+        };
         Self {
             file,
+            legacy_file,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
                 .build()
@@ -105,15 +132,50 @@ impl Auth {
     pub async fn sign_out(&self) {
         *self.cache.lock().await = Cache::default();
         let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_file(&self.legacy_file);
     }
 
-    fn save(&self, user: &UserToken) {
+    fn write_protected(path: &PathBuf, user: &UserToken) -> anyhow::Result<()> {
+        let plain = serde_json::to_vec(user)?;
+        let cipher = crate::credential_store::protect(&plain)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        use std::io::Write;
+        let mut f = options.open(&tmp)?;
+        f.write_all(&cipher)?;
+        f.sync_all()?;
+        drop(f);
+        if let Err(error) = replace_file(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
+        }
+        let _ = std::fs::remove_file(path.with_extension("json"));
+        Ok(())
+    }
+
+    fn save(&self, user: &UserToken) -> anyhow::Result<()> {
+        let plain = serde_json::to_vec(user)?;
+        let cipher = crate::credential_store::protect(&plain)?;
         if let Some(dir) = self.file.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir)?;
         }
-        if let Ok(s) = serde_json::to_string_pretty(user) {
-            let _ = std::fs::write(&self.file, s);
+        let tmp = self.file.with_extension(format!("{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4()));
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(&cipher)?;
+        f.sync_all()?;
+        drop(f);
+        if let Err(error) = replace_file(&tmp, &self.file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
         }
+        // Remove the old plaintext only after the encrypted replacement is durable.
+        let _ = std::fs::remove_file(&self.legacy_file);
+        Ok(())
     }
 
     async fn form(&self, url: &str, params: &[(&str, &str)]) -> Result<(u16, Value)> {
@@ -180,7 +242,7 @@ impl Auth {
                 .await?;
             if status == 200 {
                 let user = user_from(&v)?;
-                self.save(&user);
+                self.save(&user)?;
                 *self.cache.lock().await = Cache {
                     user: Some(user),
                     ..Default::default()
@@ -222,7 +284,7 @@ impl Auth {
             bail!("Your sign-in expired. Please sign in again. (HTTP {status})");
         }
         let fresh = user_from(&v)?;
-        self.save(&fresh);
+        self.save(&fresh)?;
         cache = self.cache.lock().await;
         cache.user = Some(fresh.clone());
         Ok(fresh.access_token)
@@ -290,6 +352,30 @@ impl Auth {
     }
 
     /// Token for the Xbox home streaming ("xhome") service, and the region host to use.
+    /// 取绑定账号的 Xbox 玩家代号（Gamertag）。
+    pub async fn gamertag(&self) -> Result<String> {
+        let xs = self.authorize("http://xboxlive.com").await?;
+        let res = self
+            .http
+            .get("https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag")
+            .header("Authorization", format!("XBL3.0 x={};{}", xs.uhs, xs.token))
+            .header("x-xbl-contract-version", "2")
+            .header("Accept", "application/json")
+            .send()
+            .await?;
+        let v: Value = res.json().await.unwrap_or(Value::Null);
+        if let Some(arr) = v["profileUsers"][0]["settings"].as_array() {
+            for s in arr {
+                if s["id"].as_str() == Some("Gamertag") {
+                    if let Some(val) = s["value"].as_str() {
+                        return Ok(val.to_string());
+                    }
+                }
+            }
+        }
+        bail!(crate::i18n::t("Xbox 没有返回玩家代号"))
+    }
+
     pub async fn stream_token(&self) -> Result<StreamToken> {
         if let Some(s) = self.cache.lock().await.stream.clone() {
             if s.expires_at > now() + 300 {
@@ -392,6 +478,35 @@ impl Auth {
     }
 }
 
+fn replace_file(from: &PathBuf, to: &PathBuf) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::{
+            Foundation::GetLastError,
+            Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
+        };
+        let from_wide: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+        let to_wide: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                from_wide.as_ptr(),
+                to_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(std::io::Error::from_raw_os_error(code as i32));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
+}
+
 fn user_from(v: &Value) -> Result<UserToken> {
     Ok(UserToken {
         access_token: v["access_token"]
@@ -404,4 +519,53 @@ fn user_from(v: &Value) -> Result<UserToken> {
             .into(),
         expires_at: now() + v["expires_in"].as_u64().unwrap_or(3600),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let path = std::env::temp_dir().join(format!("xsp-auth-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn replacing_an_existing_credential_file_keeps_the_new_contents() {
+        let dir = temp_dir();
+        let source = dir.join("token.tmp");
+        let target = dir.join("token.bin");
+        std::fs::write(&source, b"new encrypted bytes").unwrap();
+        std::fs::write(&target, b"old encrypted bytes").unwrap();
+
+        replace_file(&source, &target).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new encrypted bytes");
+        assert!(!source.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn migration_deletes_plaintext_only_after_encrypted_copy_is_readable() {
+        let dir = temp_dir();
+        let legacy = dir.join("tokens.json");
+        let old = UserToken {
+            access_token: "test-access".into(),
+            refresh_token: "test-refresh".into(),
+            expires_at: now() + 600,
+        };
+        std::fs::write(&legacy, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let auth = Auth::new(legacy.clone());
+        let encrypted = legacy.with_extension("bin");
+        assert!(!legacy.exists());
+        let recovered = crate::credential_store::unprotect(&std::fs::read(encrypted).unwrap()).unwrap();
+        let recovered: UserToken = serde_json::from_slice(&recovered).unwrap();
+        assert_eq!(recovered.refresh_token, old.refresh_token);
+        assert!(auth.cache.blocking_lock().user.is_some());
+        drop(auth);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

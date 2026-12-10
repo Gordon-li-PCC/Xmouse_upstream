@@ -1,23 +1,37 @@
-# Build output
-target/
-release/
-dist/
+# Local builds and release archives
+/target/
+/dist/
+/release/
 *.exe
+*.dll
 *.pdb
 *.zip
+*.res
 
-# Notes and docs (kept local), except the README
-*.md
-!README.md
-
-# Logs and local tools
+# Personal runtime data and account credentials (never publish)
+/config/
+/profiles/
+/portable.flag
+**/xbox-tokens.json
+**/ps-credentials.bin
+**/ps-cache/
+**/settings.json
+**/app.ron
 *.log
-.claude/
-graphify-out/
-.vscode/
-.idea/
+*.bak
+*.tmp
+*.pfx
+*.p12
+*.key
+*.pem
+*.cer
+.env
+.env.*
 
-# OS junk
+# Local editors and caches
+.idea/
+.vscode/
+__pycache__/
 Thumbs.db
 desktop.ini
 .DS_Store

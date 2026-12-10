@@ -1,6 +1,6 @@
 //! GPU video decoding (Windows): Windows' own H.264 decoder (Media Foundation) running on the
 //! graphics card through D3D11, in low-latency mode so every frame comes out as soon as it's
-//! decoded. Frames are handed over as NV12, the format the RTX upscaler takes.
+//! decoded. Frames are handed over as NV12 for picture processing or conversion to RGBA.
 //!
 //! Everything here runs on the video thread that created it (COM objects stay on that thread).
 

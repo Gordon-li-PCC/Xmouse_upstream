@@ -1,21 +1,21 @@
 [package]
-name = "xmouse"
-version = "1.2.1"
+name = "xstreampad"
+version = "1.2.1-c"
 edition = "2021"
-description = "Play your own Xbox with mouse and keyboard over your home network"
+description = "XStreamPad - XBOX Streaming & Mapping Control Pad: Xbox streaming + keyboard and mouse controller mapping"
 license = "CC-BY-NC-SA-4.0"
+repository = "https://github.com/Gordon-li-PCC/XStreamPad"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "persistence"] }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "persistence", "links", "clipboard"] }
 egui = "0.37"
 egui_glow = "0.37"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 webrtc = "0.17"
-# The WebRTC library's socket trait is declared with it (src/icenet.rs).
-async-trait = "0.1"
 bytes = "1"
 uuid = { version = "1", features = ["v4"] }
 directories = "6"
@@ -28,37 +28,22 @@ url = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 opus = "0.3"
 cpal = "0.18.2"
-# Unpacking a plugin's release zip (src/plugin/install.rs): stored and deflate only.
-zip = { version = "9.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
 # timeBeginPeriod(1): 1 ms timer resolution for the input loop (Windows defaults to ~15.6 ms).
-# WSAIoctl: switching off ICMP error reports on the connection sockets (src/icenet.rs).
-windows-sys = { version = "0.61", features = ["Win32_Media", "Win32_Networking_WinSock", "Win32_System_IO"] }
-# RTX Video Super Resolution: D3D11 video processor + WGL_NV_DX_interop (src/vsr.rs).
+windows-sys = { version = "0.61", features = ["Win32_Media", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
 # GPU video decoding: Media Foundation's H.264 decoder on D3D11 (src/hwdecode.rs).
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
-    # Frame-generation probe (examples/fgprobe.rs): D3D12 device and swapchain, run-time HLSL
-    # compilation, a plain Win32 window, loading the vendors' DLLs by path.
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Direct3D_Fxc",
-    "Win32_Security",
-    # Checking who signed a downloaded frame-generation library (src/framegen/install.rs).
-    "Win32_Security_Cryptography",
-    "Win32_Security_Cryptography_Catalog",
-    "Win32_Security_Cryptography_Sip",
-    "Win32_Security_WinTrust",
     "Win32_System_LibraryLoader",
-    "Win32_System_Threading",
-    "Win32_UI_WindowsAndMessaging",
+    # 左右修饰键的底层键盘钩子（src/keys.rs）
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
-    # The display's refresh rate, for Smooth motion (src/app.rs).
-    "Win32_Graphics_Gdi",
-    "Win32_Graphics_OpenGL",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
 ] }
@@ -75,4 +60,8 @@ codegen-units = 4
 strip = true
 
 [profile.dev.package."*"]
+opt-level = 2
+
+# Optimize the application input and video paths during real-console testing.
+[profile.dev.package.xstreampad]
 opt-level = 2

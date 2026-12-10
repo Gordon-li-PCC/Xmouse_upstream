@@ -136,6 +136,8 @@ trait FrameSource {
     fn push(&mut self, item: Self::Item);
     /// Complete access units, oldest first. Returns true when a frame was lost for good.
     fn pop(&mut self, out: &mut Vec<Vec<u8>>) -> bool;
+    /// Remote Play can require reference-frame decoding without presentation.
+    fn present_last(&self) -> bool { true }
 }
 
 impl FrameSource for Assembler {
@@ -152,6 +154,8 @@ impl FrameSource for Assembler {
 pub enum VideoIn {
     /// One complete access unit in Annex-B form (start codes between NAL units).
     Unit(Vec<u8>),
+    /// Decode this reference frame without showing it (PS protocol flag).
+    HiddenUnit(Vec<u8>),
     /// A frame was dropped before it got here: the following ones can't be trusted until the
     /// next full picture, so the decoder asks for one.
     Lost,
@@ -162,14 +166,16 @@ pub enum VideoIn {
 struct Units {
     ready: Vec<Vec<u8>>,
     lost: bool,
+    hidden_last: bool,
 }
 
 impl FrameSource for Units {
     type Item = VideoIn;
     fn push(&mut self, item: VideoIn) {
         match item {
-            VideoIn::Unit(data) if !data.is_empty() => self.ready.push(data),
-            VideoIn::Unit(_) => {}
+            VideoIn::Unit(data) if !data.is_empty() => {self.ready.push(data);self.hidden_last=false;},
+            VideoIn::HiddenUnit(data) if !data.is_empty() => {self.ready.push(data);self.hidden_last=true;},
+            VideoIn::Unit(_) | VideoIn::HiddenUnit(_) => {}
             VideoIn::Lost => self.lost = true,
         }
     }
@@ -177,6 +183,7 @@ impl FrameSource for Units {
         out.append(&mut self.ready);
         std::mem::take(&mut self.lost)
     }
+    fn present_last(&self) -> bool { !self.hidden_last }
 }
 
 /// How many access units may wait for the decoder of [`spawn_unit_decoder`] (2 s at 60 fps).
@@ -258,7 +265,7 @@ fn spawn_decode_loop<S: FrameSource + 'static>(
     repaint: Repaint,
 ) {
     std::thread::Builder::new()
-        .name("xmouse-video".into())
+        .name("xstreampad-video".into())
         .spawn(move || {
             let mut decoder = match Decoder::new() {
                 Ok(d) => d,
@@ -310,17 +317,18 @@ fn spawn_decode_loop<S: FrameSource + 'static>(
                 }
                 let last = samples.len().saturating_sub(1);
                 for (i, sample) in samples.iter().enumerate() {
+                    let present=i==last&&builder.present_last();
                     let t = Instant::now();
                     #[cfg(windows)]
                     if let Some(g) = gpu.as_mut() {
-                        match g.decode(sample, i == last) {
+                        match g.decode(sample, present) {
                             Ok(picture) => {
                                 gpu_errors = 0;
                                 decoded += 1;
                                 decode_ms += t.elapsed().as_secs_f64() * 1000.0;
                                 // A decoder that takes frames but never hands one back would
                                 // leave the screen black: after ~2 s of that, use the CPU.
-                                if i == last {
+                                if present {
                                     if picture.is_some() {
                                         gpu_silent = 0;
                                     } else {
@@ -369,7 +377,7 @@ fn spawn_decode_loop<S: FrameSource + 'static>(
                             errors = 0;
                             decoded += 1;
                             decode_ms += t.elapsed().as_secs_f64() * 1000.0;
-                            if i != last {
+                            if !present {
                                 continue; // a newer frame is already here: don't draw this one
                             }
                             let (w, h) = yuv.dimensions();

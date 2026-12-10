@@ -1,4 +1,4 @@
-Fonts bundled with XMouse are licensed under the SIL Open Font License 1.1.
+Fonts bundled with XStreamPad are licensed under the SIL Open Font License 1.1.
 
 ===== onest
 Copyright 2021 The Onest Project Authors (https://github.com/googlefonts/onest)

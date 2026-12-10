@@ -21,12 +21,12 @@ use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 
-use xmouse::mapper::Mapper;
-use xmouse::packet;
-use xmouse::profile::builtin_profiles;
-use xmouse::storage::PlayMode;
-use xmouse::stream::{connect, Phase, Shared, Signaling, StreamConfig};
-use xmouse::xhome::IceCandidate;
+use xstreampad::mapper::Mapper;
+use xstreampad::packet;
+use xstreampad::profile::{builtin_profiles, Action, Binding, BindMode, Layer};
+use xstreampad::storage::{PlayMode, Storage};
+use xstreampad::stream::{connect, Phase, Shared, Signaling, StreamConfig};
+use xstreampad::xhome::IceCandidate;
 
 #[derive(Default)]
 struct Seen {
@@ -195,12 +195,31 @@ impl Signaling for FakeConsole {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plays_against_fake_console() {
     let _ = env_logger::builder().is_test(true).try_init();
+    xstreampad::init_crypto();
     let console = Arc::new(FakeConsole::new());
-    let profile = builtin_profiles()
+    let mut profile = builtin_profiles()
         .into_iter()
-        .find(|p| p.id == "gta-v")
+        .find(|p| p.id == "gta-vi")
         .unwrap();
+    let binding = |input: &str, action| Binding { input: input.into(), action,
+        extra_actions: vec![], walk: None, mode: BindMode::Hold, switch_layer: None, label: String::new() };
+    let mut combo = binding("V", Action::LeftThumb);
+    combo.extra_actions.push(Action::RightThumb);
+    let mut switch = binding("K", Action::None);
+    switch.switch_layer = Some("Custom vehicle".into());
+    profile.layers = vec![
+        Layer { name: "Custom base".into(), bindings: vec![binding("Z", Action::RightTrigger),
+            binding("Mouse0", Action::LeftTrigger), combo, switch] },
+        Layer { name: "Custom vehicle".into(), bindings: vec![binding("Z", Action::X)] },
+    ];
+    // Save edits over the built-in ID, then load them exactly as the app does on startup.
+    let dir = std::env::temp_dir().join(format!("xstreampad-stream-{}", uuid::Uuid::new_v4()));
+    let storage = Storage::new(dir.clone());
+    storage.save_profile(&profile).unwrap();
+    let profile = storage.profiles().into_iter().find(|p| p.id == "gta-vi").unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
     let shared = Shared::new(Mapper::new(profile));
+    shared.set_mapping_enabled(false);
     let cfg = StreamConfig {
         mode: PlayMode::Tv,
         video_bitrate: 1000,
@@ -231,16 +250,50 @@ async fn plays_against_fake_console() {
     }
     assert_eq!(shared.status().phase, Phase::Connected);
 
-    // Hold "shoot" and move the mouse right.
+    // Ready is neutral. Resuming uses the saved Z remap rather than the old Mouse0 -> RT.
+    shared.set_mapping_enabled(true);
     {
         let mut m = shared.mapper.lock().unwrap();
-        m.press("Mouse0", 0.0);
+        m.press("Z", shared.now_ms());
+        m.press("Mouse0", shared.now_ms());
+        m.press("V", shared.now_ms());
     }
     for _ in 0..20 {
         shared.mapper.lock().unwrap().mouse_move(12.0, 0.0);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let changed_layer_start = console.seen.lock().unwrap().input.len();
+    {
+        let mut m = shared.mapper.lock().unwrap();
+        m.release("Z"); m.release("Mouse0"); m.release("V");
+        m.press("K", shared.now_ms()); m.release("K");
+        m.press("Z", shared.now_ms());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(console.seen.lock().unwrap().input[changed_layer_start..].iter()
+        .filter_map(|p| packet::parse(p).and_then(|p| p.3))
+        .any(|p| p.buttons & Action::X.button_bit() != 0 && p.rt == 0),
+        "saved upper-layer override reached the console");
+    shared.set_mapping_enabled(false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let paused_start = console.seen.lock().unwrap().input.len();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    {
+        let seen = console.seen.lock().unwrap();
+        let paused: Vec<_> = seen.input[paused_start..].iter()
+            .filter_map(|p| packet::parse(p).and_then(|p| p.3)).collect();
+        assert!(paused.len() >= 5);
+        assert!(paused.iter().all(|p| (p.buttons, p.lt, p.rt, p.lx, p.ly, p.rx, p.ry) == (0, 0, 0, 0, 0, 0, 0)),
+            "F8 suspension must send neutral packets while keys were held");
+    }
+    shared.set_mapping_enabled(true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let resumed_start = console.seen.lock().unwrap().input.len();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(console.seen.lock().unwrap().input[resumed_start..].iter()
+        .filter_map(|p| packet::parse(p).and_then(|p| p.3)).all(|p| p.buttons == 0 && p.rt == 0),
+        "resume must not replay held keys");
     shared.stop();
     let result = tokio::time::timeout(Duration::from_secs(10), task)
         .await
@@ -275,8 +328,11 @@ async fn plays_against_fake_console() {
     assert!(pads.len() > 30, "only {} input packets", pads.len());
     assert!(
         pads.iter()
-            .any(|(_, _, _, pad)| pad.as_ref().is_some_and(|p| p.rt == 65535 && p.rx > 0)),
-        "shoot + aim right reached the console"
+            .any(|(_, _, _, pad)| pad.as_ref().is_some_and(|p|
+                p.rt == 65535 && p.lt == 65535 && p.rx > 0
+                && p.buttons & Action::LeftThumb.button_bit() != 0
+                && p.buttons & Action::RightThumb.button_bit() != 0)),
+        "saved keyboard remap + mouse remap + simultaneous L3/R3 + aim reached the console"
     );
     let acks: usize = pads.iter().map(|(_, _, meta, _)| *meta).sum();
     assert!(acks > 5, "video frames acknowledged: {acks}");

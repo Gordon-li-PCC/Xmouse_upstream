@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.24)
+project(xsp_ps LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(LIBCHIAKING_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LIBCHIAKING_KAKUSAN OFF CACHE BOOL "" FORCE)
+set(LIBCHIAKING_CLOUD OFF CACHE BOOL "" FORCE)
+set(LIBCHIAKING_CURL ON CACHE BOOL "" FORCE)
+set(LIBCHIAKING_CRYPTO_OPENSSL ON CACHE BOOL "" FORCE)
+set(LIBCHIAKING_MEDIA_OPUS OFF CACHE BOOL "" FORCE)
+set(LIBCHIAKING_MINIUPNPC OFF CACHE BOOL "" FORCE)
+set(LIBCHIAKING_UNITY_BUILD OFF CACHE BOOL "" FORCE)
+# Exactly one protocol implementation is linked. The older C tree is not used.
+add_subdirectory(../../third_party/chiaki-ng-core chiaki-core)
+# This test phase requires the user to power the console on manually. Also
+# block retry-triggered wakes inside the core, after the initial presence check.
+target_compile_definitions(libchiaking_chiaki_ng PRIVATE XSP_PS_MANUAL_POWER_ONLY=1)
+add_library(xsp_ps SHARED ps_bridge.cpp)
+target_link_libraries(xsp_ps PRIVATE libchiaking_chiaki_ng)
+target_compile_definitions(xsp_ps PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(xsp_ps PRIVATE /utf-8 /W4 /EHsc)
+set_target_properties(xsp_ps PROPERTIES OUTPUT_NAME xsp_ps)

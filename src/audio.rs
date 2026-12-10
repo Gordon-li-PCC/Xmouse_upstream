@@ -88,9 +88,29 @@ impl AudioOut {
 
     /// One 20 ms packet went missing: let the decoder fill the hole (packet-loss concealment).
     pub fn conceal(&mut self) {
-        if let Ok(n) = self.dec.decode_float(&[], &mut self.pcm[..960 * 2], false) {
+        self.conceal_samples(960);
+    }
+
+    /// Remote Play announces its packet duration, which can differ from Xbox's
+    /// 20 ms. Conceal exactly that duration instead of extending the audio clock.
+    pub fn conceal_samples(&mut self, samples: usize) {
+        if ![120, 240, 480, 960, 1920, 2880, 5760].contains(&samples) { return; }
+        if let Ok(n) = self.dec.decode_float(&[], &mut self.pcm[..samples * 2], false) {
             push(&self.ring, &self.pcm[..n * 2]);
         }
+    }
+
+    /// PS raw PCM fallback, already negotiated as 48 kHz signed 16-bit samples.
+    /// The common output ring always uses interleaved stereo floats.
+    pub fn pcm16(&mut self, bytes: &[u8], channels: usize) {
+        if !(1..=2).contains(&channels) || bytes.len() % (channels * 2) != 0 { return; }
+        let mut pcm = Vec::with_capacity(bytes.len() / channels);
+        for frame in bytes.chunks_exact(channels * 2) {
+            let left = i16::from_le_bytes([frame[0],frame[1]]) as f32 / 32768.0;
+            let right = if channels == 2 {i16::from_le_bytes([frame[2],frame[3]]) as f32 / 32768.0} else {left};
+            pcm.extend_from_slice(&[left,right]);
+        }
+        push(&self.ring, &pcm);
     }
 
     /// Samples (interleaved stereo) waiting to be played.
@@ -159,7 +179,7 @@ pub async fn play(track: Arc<TrackRemote>, shared: Arc<Shared>) {
 /// The cpal stream is not `Send`: own it on its own thread until the session stops.
 fn spawn_output(ring: SharedRing, shared: Arc<Shared>) {
     let _ = std::thread::Builder::new()
-        .name("xmouse-audio".into())
+        .name("xstreampad-audio".into())
         .spawn(move || {
             let host = cpal::default_host();
             let Some(device) = host.default_output_device() else {

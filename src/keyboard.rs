@@ -8,7 +8,7 @@ use crate::theme::{bold, mono, motion, EDGE, IDLE, INK, KEY, LABEL, MUTED, PAGE,
 pub enum Usable {
     /// Can be bound.
     Yes,
-    /// Used by XMouse itself (hotkeys).
+    /// Used by X流柄 itself (hotkeys).
     AppKey,
     /// Not reported separately by the window system.
     No,
@@ -150,7 +150,7 @@ fn build_layout() -> Vec<KeyDef> {
         4,
         0.0,
         &[
-            ("Shift", "Shift", 2.25),
+            ("LShift", "左Shift", 2.25),
             ("Z", "Z", 1.0),
             ("X", "X", 1.0),
             ("C", "C", 1.0),
@@ -161,7 +161,7 @@ fn build_layout() -> Vec<KeyDef> {
             ("Comma", ",", 1.0),
             ("Period", ".", 1.0),
             ("Slash", "/", 1.0),
-            ("Shift", "Shift", 1.25),
+            ("RShift", "右Shift", 1.25),
             ("Up", "↑", 1.0),
         ],
     );
@@ -170,12 +170,12 @@ fn build_layout() -> Vec<KeyDef> {
         5,
         0.0,
         &[
-            ("Ctrl", "Ctrl", 1.5),
-            ("", "Win", 1.25),
-            ("Alt", "Alt", 1.25),
+            ("LCtrl", "左Ctrl", 1.5),
+            ("LWin", "左Win", 1.25),
+            ("LAlt", "左Alt", 1.25),
             ("Space", "Space", 6.0),
-            ("Alt", "Alt", 1.25),
-            ("Ctrl", "Ctrl", 1.25),
+            ("RAlt", "右Alt", 1.25),
+            ("RCtrl", "右Ctrl", 1.25),
             ("Left", "←", 1.0),
             ("Down", "↓", 1.0),
             ("Right", "→", 1.0),
@@ -323,7 +323,7 @@ pub fn draw(
         let key_rect = p.text(
             top.left_top() + vec2(pad, pad * 0.7),
             Align2::LEFT_TOP,
-            d.label,
+            crate::i18n::t(d.label),
             mono((u * 0.24).max(9.0)),
             text_col,
         );
@@ -339,10 +339,10 @@ pub fn draw(
         }
         if d.usable == Usable::AppKey {
             let what = match d.code {
-                "F6" => "Deadzone",
+                "F6" => crate::i18n::t("死区"),
                 "F7" => "Overlay",
                 "F8" => "Release",
-                _ => "Fullscreen",
+                _ => crate::i18n::t("全屏"),
             };
             let mut size = (u * 0.2).max(8.0);
             while size > 7.0
@@ -402,14 +402,14 @@ pub fn draw(
     ui.painter().text(
         pos2(split_x - 10.0, lr.center().y),
         Align2::RIGHT_CENTER,
-        "← LEFT HAND",
+        crate::i18n::t("← 左手"),
         mono(11.5),
         LABEL,
     );
     ui.painter().text(
         pos2(split_x + 10.0, lr.center().y),
         Align2::LEFT_CENTER,
-        "RIGHT HAND →",
+        crate::i18n::t("右手 →"),
         mono(11.5),
         LABEL,
     );
@@ -440,10 +440,10 @@ pub fn legend(ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         for (fill, stroke, label, dashed) in [
-            (KEY, Stroke::new(1.5, INK), "bound", false),
-            (IDLE, Stroke::new(1.0, EDGE), "free", false),
-            (INK, Stroke::NONE, "app key", false),
-            (PAGE, Stroke::NONE, "cannot be used", true),
+            (KEY, Stroke::new(1.5, INK), crate::i18n::t("已绑定"), false),
+            (IDLE, Stroke::new(1.0, EDGE), crate::i18n::t("空闲"), false),
+            (INK, Stroke::NONE, crate::i18n::t("软件键"), false),
+            (PAGE, Stroke::NONE, crate::i18n::t("不可用"), true),
         ] {
             let (r, _) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::hover());
             if dashed {
@@ -470,7 +470,13 @@ mod tests {
     #[test]
     fn all_codes_are_known_inputs() {
         for d in layout() {
-            if d.code.is_empty() || ["Shift", "Ctrl", "Alt"].contains(&d.code) {
+            if d.code.is_empty()
+            || [
+                "Shift", "Ctrl", "Alt", "LShift", "RShift", "LCtrl", "RCtrl", "LAlt", "RAlt",
+                "LWin", "RWin",
+            ]
+            .contains(&d.code)
+        {
                 continue;
             }
             assert!(
@@ -484,6 +490,52 @@ mod tests {
                 "name round trip for {}",
                 d.code
             );
+        }
+    }
+
+    #[test]
+    fn software_hotkeys_are_reserved_but_other_function_keys_are_bindable() {
+        let reserved: Vec<_> = layout().iter()
+            .filter(|d| d.usable == Usable::AppKey).map(|d| d.code).collect();
+        assert_eq!(reserved, ["F6", "F7", "F8", "F11"]);
+        for code in ["F1", "F2", "F3", "F4", "F5", "F9", "F10", "F12"] {
+            assert_eq!(layout().iter().find(|d| d.code == code).unwrap().usable, Usable::Yes);
+        }
+    }
+
+    #[test]
+    fn clicking_software_hotkeys_does_not_select_them() {
+        for code in ["F6", "F7", "F8", "F11", "F5"] {
+            let ctx = egui::Context::default();
+            let def = layout().iter().find(|d| d.code == code).unwrap();
+            let frame = |time, events| {
+                let mut result = (None, egui::Pos2::ZERO);
+                let input = egui::RawInput {
+                    time: Some(time), events,
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+                    ..Default::default()
+                };
+                let _ = crate::test_frame(&ctx, input, |ui| {
+                    let u = 40.0;
+                    let gap = 3.2;
+                    let at = ui.cursor().min + vec2(def.x * u + (def.w * u - gap) * 0.5, u * 0.4);
+                    // A stale selection or profile binding must not unlock a software key.
+                    let clicked = draw(ui, u * UNITS, layout(), |_| KeyLook {
+                        bound: true, action: "Action".into(), pad: "A".into(),
+                    }, Some(code));
+                    result = (clicked, at);
+                });
+                result
+            };
+            let (_, at) = frame(0.0, vec![]);
+            frame(0.01, vec![egui::Event::PointerMoved(at)]);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed,
+                modifiers: Default::default(),
+            };
+            frame(0.02, vec![button(true)]);
+            let (clicked, _) = frame(0.03, vec![button(false)]);
+            assert_eq!(clicked, if code == "F5" { Some("F5") } else { None }, "{code}");
         }
     }
 

@@ -1,4 +1,4 @@
-//! A moving test picture in place of a console's video (`XMOUSE_TEST_VIDEO=30` or `60`, in a
+//! A moving test picture in place of a console's video (`XSTREAM_TEST_VIDEO=30` or `60`, in a
 //! demo session), for checking the picture settings by eye.
 //!
 //! It goes through the same path as decoded video: 1080p frames at the stream's 60 fps, each
@@ -153,7 +153,7 @@ fn background() -> Canvas {
     }
     // A sign that moves with the scene: text in motion.
     c.rect(300, 600, 300, 70, 30, Some((128, 128)));
-    c.text("XMOUSE", 316, 614, 6, 235);
+    c.text("XSTREAM", 316, 614, 6, 235);
     c.rect(1250, 640, 150, 36, 235, Some((128, 128)));
     c.text("TEST 0123", 1258, 648, 2, 20);
     c
@@ -193,7 +193,7 @@ fn compose(bg: &Canvas, content: u32, content_fps: u32) -> Canvas {
     c.rect(bx + 24, by + 24, 48, 48, 235, None);
     // The HUD stands still.
     c.rect(24, 24, 470, 64, 24, Some((128, 128)));
-    c.text(&format!("XMOUSE TEST {content_fps} FPS"), 36, 34, 3, 235);
+    c.text(&format!("XSTREAM TEST {content_fps} FPS"), 36, 34, 3, 235);
     c.text(&format!("{:06}", content % 1_000_000), 36, 64, 2, 200);
     c.rect(1700, 860, 180, 180, 40, Some((128, 128)));
     c.rect(1704, 864, 172, 172, 110, None);
@@ -207,7 +207,7 @@ pub fn spawn(shared: Arc<Shared>, repaint: Repaint, content_fps: u32) {
     let repeat = (STREAM_FPS / content_fps).max(1);
     log::info!("test video: {content_fps} fps pictures in a {STREAM_FPS} fps stream");
     let _ = std::thread::Builder::new()
-        .name("xmouse-testvideo".into())
+        .name("xstreampad-testvideo".into())
         .spawn(move || {
             let bg = background();
             let start = Instant::now();

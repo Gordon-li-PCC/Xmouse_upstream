@@ -1,9 +1,9 @@
-//! Diagnostic: let Chromium's WebRTC talk to the console through XMouse's own sign-in and
-//! xHome signalling. If the browser gets video and XMouse doesn't, the difference is in the
+//! Diagnostic: let Chromium's WebRTC talk to the console through X流柄's own sign-in and
+//! xHome signalling. If the browser gets video and X流柄 doesn't, the difference is in the
 //! WebRTC stack (webrtc-rs); if neither does, it is in sign-in / session setup.
 //!
 //! Run:  cargo run --release --example relay     then open http://127.0.0.1:8787
-//! (Close XMouse's own session first; the console takes one remote session at a time.)
+//! (Close X流柄's own session first; the console takes one remote session at a time.)
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,9 +12,9 @@ use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use xmouse::auth::Auth;
-use xmouse::storage::Storage;
-use xmouse::xhome::{describe_failure, IceCandidate, XHome};
+use xstreampad::auth::Auth;
+use xstreampad::storage::Storage;
+use xstreampad::xhome::{describe_failure, IceCandidate, XHome};
 
 const ADDR: &str = "127.0.0.1:8787";
 
@@ -26,13 +26,13 @@ struct Session {
 #[tokio::main]
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    xmouse::init_crypto();
+    xstreampad::init_crypto();
     let storage = Storage::new(Storage::default_dir());
     let auth = Arc::new(Auth::new(storage.token_file()));
     let token = auth
         .stream_token()
         .await
-        .context("sign in with XMouse first")?;
+        .context("sign in with X流柄 first")?;
     let api = XHome::new(&token.host, &token.token);
 
     let mut console = storage.settings().last_console;
@@ -163,7 +163,7 @@ async fn handle(mut sock: TcpStream, s: &Session) -> Result<()> {
     Ok(())
 }
 
-const PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>XMouse relay</title>
+const PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>X流柄 relay</title>
 <style>body{background:#111;color:#ddd;font:13px monospace;margin:0}video{width:100%;max-height:70vh;background:#000}
 #log{white-space:pre-wrap;padding:8px;height:28vh;overflow:auto}button{margin:6px}</style>
 <video id="v" autoplay playsinline muted></video>

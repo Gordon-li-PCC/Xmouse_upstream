@@ -184,7 +184,7 @@ struct Textures {
 /// Shared behind an `Arc`: the drawing is on screen every frame of a session, and copying
 /// sixteen texture handles (each a trip through the texture manager's lock) per frame is waste.
 fn textures(ctx: &egui::Context, layout: &Layout) -> std::sync::Arc<Textures> {
-    let id = egui::Id::unique(("xmouse-controller-textures", layout.name));
+    let id = egui::Id::unique(("xstreampad-controller-textures", layout.name));
     if let Some(t) = ctx.data(|d| d.get_temp::<std::sync::Arc<Textures>>(id)) {
         return t;
     }

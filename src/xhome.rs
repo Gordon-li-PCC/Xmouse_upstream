@@ -235,18 +235,8 @@ impl XHome {
         bail!("The console rejected the connection offer: {}", exchange)
     }
 
-    /// Send our ICE candidates, get the console's, with the IPv4 addresses hidden in Teredo
-    /// addresses added (see [`expand_teredo`]).
+    /// Send our ICE candidates, get the console's.
     pub async fn exchange_ice(
-        &self,
-        id: &str,
-        candidates: &[IceCandidate],
-    ) -> Result<Vec<IceCandidate>> {
-        Ok(expand_teredo(self.exchange_ice_raw(id, candidates).await?))
-    }
-
-    /// Send our ICE candidates, get the console's exactly as it signalled them.
-    pub async fn exchange_ice_raw(
         &self,
         id: &str,
         candidates: &[IceCandidate],
@@ -277,7 +267,7 @@ impl XHome {
         log::info!("ICE: console candidates {v}");
         let remote: Vec<IceCandidate> =
             serde_json::from_str(v["exchangeResponse"].as_str().context("No ICE answer")?)?;
-        Ok(remote)
+        Ok(expand_teredo(remote))
     }
 }
 
@@ -299,11 +289,6 @@ fn chrono_offset_minutes() -> i64 {
 }
 
 /// Consoles often advertise a Teredo IPv6 address; also offer the IPv4 address embedded in it.
-///
-/// The guesses are made whatever else the console lists. A private IPv4 address in the list
-/// says nothing about being reachable from outside the home, and for a player away from home
-/// the guessed `<public address>:9002` can be the only candidate that works. Guesses that lead
-/// nowhere cost a few unanswered packets and nothing else (see `icenet`).
 pub fn expand_teredo(remote: Vec<IceCandidate>) -> Vec<IceCandidate> {
     let mut out = Vec::new();
     for c in remote {

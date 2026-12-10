@@ -1,0 +1,3 @@
+# Raw texture and controller data must remain byte-for-byte binary assets.
+*.rgba binary
+*.bin binary

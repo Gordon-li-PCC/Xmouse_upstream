@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, AtomicU32};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,9 +16,6 @@ use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::RTCDataChannel;
-use webrtc::ice::network_type::NetworkType;
-use webrtc::ice::udp_mux::{UDPMux, UDPMuxDefault, UDPMuxParams};
-use webrtc::ice::udp_network::UDPNetwork;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
@@ -124,6 +121,9 @@ impl VideoQueue {
 /// State shared between the UI thread and the connection tasks.
 pub struct Shared {
     pub mapper: Mutex<Mapper>,
+    /// Suspended sessions continue the connection, but only send neutral controller frames.
+    mapping_enabled: AtomicBool,
+    input_timing: Mutex<crate::input_timing::InputTiming>,
     /// Deadzone finder: when set, a constant right-stick push of this size is sent instead.
     pub finder: Mutex<Option<f32>>,
     pub status: Mutex<Status>,
@@ -131,7 +131,22 @@ pub struct Shared {
     pub video_frames: AtomicU64,
     /// Video RTP packets received (before decoding).
     pub video_packets: AtomicU64,
-    /// The UI's GPU upscaler is running: hand frames over as NV12 instead of RGBA.
+    /// 与主机之间的往返延迟（毫秒，0 = 未知）。
+    pub rtt_ms: AtomicU32,
+    /// 当前输入发送频率（Hz），可随时改。
+    pub input_hz: AtomicU32,
+    /// Nonzero only for the local controller bridge. Never used to start Xbox sessions.
+    pub(crate) external_input_pid: AtomicU32,
+    /// Cursor choice belongs to this session, never to persistent desktop preferences.
+    pub(crate) hide_cursor: AtomicBool,
+    pub(crate) cursor_error: AtomicBool,
+    pub(crate) auto_focus_veyra: AtomicBool,
+    pub(crate) veyra_focus_error: AtomicU32,
+    /// 关掉画面接收：只收输入，不解码不渲染。
+    pub video_off: AtomicBool,
+    /// 我们告诉主机的可接收带宽（REMB，bit/s）——主机编码器按它调码率。
+    pub remb_bps: AtomicU32,
+    /// The optional picture passes need NV12 instead of decoded RGBA.
     pub want_nv12: AtomicBool,
     /// Decode the video on the graphics card (set before the stream starts).
     pub gpu_decode: AtomicBool,
@@ -150,6 +165,8 @@ impl Shared {
         Arc::new(Self {
             epoch: Instant::now(),
             mapper: Mutex::new(mapper),
+            mapping_enabled: AtomicBool::new(true),
+            input_timing: Mutex::new(crate::input_timing::InputTiming::default()),
             finder: Mutex::new(None),
             status: Mutex::new(Status {
                 phase: Phase::Starting,
@@ -159,6 +176,15 @@ impl Shared {
             frames_sent: AtomicU64::new(0),
             video_frames: AtomicU64::new(0),
             video_packets: AtomicU64::new(0),
+            rtt_ms: AtomicU32::new(0),
+            input_hz: AtomicU32::new(120),
+            external_input_pid: AtomicU32::new(0),
+            hide_cursor: AtomicBool::new(true),
+            cursor_error: AtomicBool::new(false),
+            auto_focus_veyra: AtomicBool::new(false),
+            veyra_focus_error: AtomicU32::new(0),
+            video_off: AtomicBool::new(false),
+            remb_bps: AtomicU32::new(60_000_000),
             want_nv12: AtomicBool::new(false),
             gpu_decode: AtomicBool::new(false),
             video: VideoQueue::default(),
@@ -169,7 +195,9 @@ impl Shared {
     }
 
     pub fn stop(&self) {
-        let _ = self.stop_tx.send(true);
+        // Local output polls the value without a watch receiver. Persist shutdown
+        // even if no network session has subscribed (or already disconnected).
+        self.stop_tx.send_replace(true);
     }
 
     pub fn stopped(&self) -> bool {
@@ -194,15 +222,10 @@ impl Shared {
         }
     }
 
-    /// True once after the decoder asked for a full picture (see `request_keyframe`): the
-    /// session loop passes the request on to whatever is sending the video.
+    /// True once after the decoder asked for a full picture (see `request_keyframe`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn take_keyframe_request(&self) -> bool {
         self.keyframe_wanted.swap(false, Ordering::SeqCst)
-    }
-
-    /// Changes when `stop()` is called, for session loops that wait on it.
-    pub(crate) fn stop_signal(&self) -> watch::Receiver<bool> {
-        self.stop_tx.subscribe()
     }
 
     /// Milliseconds on the mapper's clock (see `epoch`).
@@ -210,20 +233,71 @@ impl Shared {
         self.epoch.elapsed().as_secs_f64() * 1000.0
     }
 
-    /// One controller state for the input loop: ticks the mapper (or the deadzone finder).
-    pub(crate) fn frame(&self) -> PadFrame {
-        let finder = *self.finder.lock().unwrap();
+    /// Change capture state together with clearing every held, queued and finder input.
+    /// Keep the same finder -> mapper lock order as `frame` and the finder hotkey.
+    pub fn set_mapping_enabled(&self, enabled: bool) {
+        let mut finder = self.finder.lock().unwrap();
         let mut mapper = self.mapper.lock().unwrap();
+        mapper.reset();
+        *finder = None;
+        self.input_timing.lock().unwrap().clear();
+        self.mapping_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn mapping_enabled(&self) -> bool { self.mapping_enabled.load(Ordering::Acquire) }
+
+    /// Serialize against capture/reset and frame preparation; never inject after suspension.
+    pub(crate) fn native_event(&self, at: Instant, event: impl FnOnce(&mut Mapper, f64)) {
+        let mut mapper = self.mapper.lock().unwrap();
+        if !self.mapping_enabled() { return; }
+        event(&mut mapper, self.now_ms());
+        self.input_timing.lock().unwrap().received(at);
+    }
+
+    pub(crate) fn native_reconcile_modifiers(&self, mask: u32) {
+        let mut mapper = self.mapper.lock().unwrap();
+        if !self.mapping_enabled() { return; }
+        for (bit, code) in crate::keys::MODS {
+            match (mask & bit != 0, mapper.is_held(code)) {
+                (true,false) => { mapper.press(code,self.now_ms()); self.input_timing.lock().unwrap().received(Instant::now()); }
+                (false,true) => { mapper.release(code); self.input_timing.lock().unwrap().received(Instant::now()); }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn input_timing(&self) -> Option<crate::input_timing::TimingSnapshot> {
+        self.input_timing.lock().unwrap().snapshot(Instant::now())
+    }
+
+    pub(crate) fn handoff(&self, batch: Option<crate::input_timing::InputBatch>) {
+        self.input_timing.lock().unwrap().handoff(batch, Instant::now());
+    }
+
+    /// One controller state for the input loop: ticks the mapper (or the deadzone finder).
+    #[cfg(test)]
+    pub(crate) fn frame(&self) -> PadFrame {
+        self.prepare_frame().0
+    }
+
+    pub(crate) fn prepare_frame(&self) -> (PadFrame, Option<crate::input_timing::InputBatch>) {
+        let finder = self.finder.lock().unwrap();
+        let mut mapper = self.mapper.lock().unwrap();
+        if !self.mapping_enabled.load(Ordering::Acquire) {
+            mapper.last_frame = PadFrame::default();
+            return (mapper.last_frame, None);
+        }
         let f = mapper.tick(self.now_ms());
-        if let Some(v) = finder {
+        let timing = self.input_timing.lock().unwrap().mapped(Instant::now());
+        if let Some(v) = *finder {
             let f = PadFrame {
                 rx: v,
                 ..Default::default()
             };
             mapper.last_frame = f;
-            return f;
+            return (f, timing);
         }
-        f
+        (f, timing)
     }
 }
 
@@ -236,16 +310,6 @@ pub struct StreamConfig {
     pub input_hz: u32,
     pub ice_servers: Vec<String>,
     pub connect_timeout: Duration,
-    /// The console's name in the service's list, to recognise it on the home network.
-    pub console_name: String,
-    /// The console's address on the home network as typed into the settings (may be empty).
-    pub console_ip: String,
-    /// Play away from home: also use the console's internet-side addresses and tell it this
-    /// PC's public address. Off = everything stays on the home network.
-    pub away: bool,
-    /// Let the WebRTC library open its own sockets, as XMouse always did, instead of running
-    /// on ours (see `icenet`). The second try when the first didn't get through.
-    pub plain_sockets: bool,
 }
 
 impl Default for StreamConfig {
@@ -260,10 +324,6 @@ impl Default for StreamConfig {
                 "stun:stun1.l.google.com:19302".into(),
             ],
             connect_timeout: Duration::from_secs(45),
-            console_name: String::new(),
-            console_ip: String::new(),
-            away: false,
-            plain_sockets: false,
         }
     }
 }
@@ -288,8 +348,7 @@ impl Signaling for XHomeSignaling {
         self.api.exchange_sdp(&self.session_id, &offer).await
     }
     async fn exchange_ice(&self, local: Vec<IceCandidate>) -> Result<Vec<IceCandidate>> {
-        // As the console signalled them: which ones are used is decided in `run_connection`.
-        self.api.exchange_ice_raw(&self.session_id, &local).await
+        self.api.exchange_ice(&self.session_id, &local).await
     }
     async fn keepalive(&self) -> Result<()> {
         self.api.keepalive(&self.session_id).await
@@ -306,27 +365,7 @@ pub async fn run_session(
     shared: Arc<Shared>,
     repaint: Repaint,
 ) {
-    let mut result = run_session_inner(&auth, &console_id, cfg.clone(), &shared, &repaint).await;
-    // Away from home the connection depends on things that differ between our own socket
-    // and the library's: ours is IPv4 only, sends from whichever address the system picks,
-    // and finds the public address itself. If that didn't get through, try once more the way
-    // XMouse always connected (IPv6 included), so nobody who could play before is left out.
-    if result.is_err()
-        && cfg.away
-        && !cfg.plain_sockets
-        && own_sockets_wanted()
-        && !shared.stopped()
-        && shared.status().phase == Phase::Connecting
-    {
-        if let Err(e) = &result {
-            log::warn!("first connection attempt failed ({e:#}); trying once more with plain sockets");
-        }
-        let cfg = StreamConfig {
-            plain_sockets: true,
-            ..cfg
-        };
-        result = run_session_inner(&auth, &console_id, cfg, &shared, &repaint).await;
-    }
+    let result = run_session_inner(&auth, &console_id, cfg, &shared, &repaint).await;
     if let Err(e) = result {
         if !shared.stopped() {
             shared.fail(format!("{e:#}"));
@@ -385,14 +424,7 @@ async fn run_session_inner(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
-    shared.set(
-        Phase::Connecting,
-        if cfg.away {
-            "Connecting to your Xbox…"
-        } else {
-            "Connecting over your home network…"
-        },
-    );
+    shared.set(Phase::Connecting, "Connecting over your home network…");
     repaint();
     let sig = Arc::new(XHomeSignaling {
         api: api.clone(),
@@ -403,7 +435,7 @@ async fn run_session_inner(
     result
 }
 
-/// UI demo (XMOUSE_DEMO=1): walk through the connection steps without a console.
+/// UI demo (XSTREAM_DEMO=1): walk through the connection steps without a console.
 pub async fn run_demo_session(shared: Arc<Shared>, repaint: Repaint) {
     for (phase, detail) in [
         (
@@ -425,17 +457,24 @@ pub async fn run_demo_session(shared: Arc<Shared>, repaint: Repaint) {
     }
     shared.set(Phase::Connected, "Connected");
     repaint();
-    // XMOUSE_TEST_VIDEO=30 (or 60): a moving test picture instead of a console, to check the
+    // XSTREAM_TEST_VIDEO=30 (or 60): a moving test picture instead of a console, to check the
     // picture settings by eye.
-    if let Some(fps) = std::env::var("XMOUSE_TEST_VIDEO")
+    if let Some(fps) = std::env::var("XSTREAM_TEST_VIDEO")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
     {
         crate::testvideo::spawn(shared.clone(), repaint.clone(), fps);
     }
+    let mut tick = tokio::time::interval(Duration::from_millis(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut schedule = crate::input_timing::InputSchedule::default();
+    let start = Instant::now();
     while !shared.stopped() {
-        tokio::time::sleep(Duration::from_millis(16)).await;
-        shared.frame();
+        tick.tick().await;
+        if !schedule.due(start.elapsed().as_micros(), shared.input_hz.load(Ordering::Relaxed)) { continue; }
+        let (_, timing) = shared.prepare_frame();
+        // Demo has no transport: never report synthetic "send latency" as a measurement.
+        let _ = timing;
         shared.frames_sent.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -675,136 +714,37 @@ pub async fn connect<S: Signaling>(
     // small audio packets did. Read with a buffer big enough for any UDP packet on the LAN.
     let mut settings = webrtc::api::setting_engine::SettingEngine::default();
     settings.set_receive_mtu(8192);
-
-    // Our own socket (see `icenet`) where the library's are fragile. If it can't be opened,
-    // the library's still work as they always did.
-    let socket = if own_sockets_wanted() && !cfg.plain_sockets {
-        match crate::icenet::IceSocket::bind() {
-            Ok(s) => Some(s),
-            Err(e) => {
-                log::warn!("could not open the connection socket ({e}); using plain ones");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    // The library asks the STUN servers itself only when the sockets are its own; with ours
-    // the public address is looked up here and added to what the console is told.
-    let stun_servers = if cfg.away {
-        cfg.ice_servers.clone()
-    } else {
-        // At home nothing outside the home network is contacted or announced.
-        vec![]
-    };
-    let mut own_candidates = Vec::new();
-    let mut mux = None;
-    if let Some(socket) = socket {
-        if !stun_servers.is_empty() {
-            match socket
-                .public_address(&stun_servers, Duration::from_millis(1200))
-                .await
-            {
-                Some(p) => own_candidates.push(crate::icenet::reflexive_candidate(&p)),
-                None => log::info!("no answer about this PC's public address"),
-            }
-        }
-        // One IPv4 socket: IPv4 addresses only, and only those that exist right now.
-        settings.set_network_types(vec![NetworkType::Udp4]);
-        settings.set_ip_filter(Box::new(crate::icenet::address_usable_now));
-        let m = UDPMuxDefault::new(UDPMuxParams::new(socket));
-        settings.set_udp_network(UDPNetwork::Muxed(m.clone()));
-        mux = Some(m);
-    }
     let api = APIBuilder::new()
         .with_media_engine(m)
         .with_interceptor_registry(registry)
         .with_setting_engine(settings)
         .build();
-    let pc = api
-        .new_peer_connection(RTCConfiguration {
-            ice_servers: if stun_servers.is_empty() || mux.is_some() {
+    let pc = Arc::new(
+        api.new_peer_connection(RTCConfiguration {
+            ice_servers: if cfg.ice_servers.is_empty() {
                 vec![]
             } else {
                 vec![RTCIceServer {
-                    urls: stun_servers,
+                    urls: cfg.ice_servers.clone(),
                     ..Default::default()
                 }]
             },
             ..Default::default()
         })
-        .await;
-    let result = match pc {
-        Ok(pc) => {
-            let pc = Arc::new(pc);
-            let result =
-                run_connection(&pc, sig, &cfg, own_candidates, &shared, &repaint).await;
-            let _ = pc.close().await;
-            result
-        }
-        Err(e) => Err(e.into()),
-    };
-    // Also when the peer connection could not even be made: otherwise the sockets and the
-    // task reading them would stay behind for as long as XMouse runs.
-    if let Some(mux) = mux {
-        let _ = mux.close().await;
-    }
+        .await?,
+    );
+    let result = run_connection(&pc, sig, &cfg, &shared, &repaint).await;
+    let _ = pc.close().await;
     result
-}
-
-/// Whether the connection should run on our own sockets. The failure they prevent is a
-/// Windows one; elsewhere the library's sockets are left alone. `XMOUSE_PLAIN_SOCKETS=1`
-/// switches them off, to compare when chasing a connection problem.
-fn own_sockets_wanted() -> bool {
-    cfg!(windows) && std::env::var_os("XMOUSE_PLAIN_SOCKETS").is_none()
-}
-
-/// The message for a connection that didn't get through. At home it names the two things
-/// that help: the console's address, and the switch for a console that is somewhere else.
-fn unreachable_message(away: bool, timed_out: bool) -> String {
-    let what = if timed_out {
-        "Timed out connecting to your Xbox"
-    } else {
-        "Could not connect to your Xbox"
-    };
-    if away {
-        format!("{what}. Check that the console is on and that both it and this PC are online.")
-    } else {
-        format!(
-            "{what} over your home network. If the console is in the same home, enter its \
-             address under More → Picture and connection → Xbox IP address. If it is somewhere \
-             else, turn on \"Play away from home\" there."
-        )
-    }
 }
 
 async fn run_connection<S: Signaling>(
     pc: &Arc<RTCPeerConnection>,
     sig: Arc<S>,
     cfg: &StreamConfig,
-    own_candidates: Vec<String>,
     shared: &Arc<Shared>,
     repaint: &Repaint,
 ) -> Result<()> {
-    // The console's address on the home network: the one from the settings, or else looked
-    // for by name while the offer is prepared and exchanged below (which takes longer than
-    // the search, so the search costs no time).
-    let typed = match crate::xbox_lan::parse_console_address(&cfg.console_ip) {
-        Ok(ip) => ip,
-        Err(_) => {
-            log::warn!("ignoring the Xbox IP address setting: not a home network address");
-            None
-        }
-    };
-    let search = if typed.is_none() && !cfg.console_name.trim().is_empty() {
-        let name = cfg.console_name.clone();
-        Some(tokio::task::spawn_blocking(move || {
-            crate::xbox_lan::discover(&name, crate::xbox_lan::DISCOVERY_WAIT)
-        }))
-    } else {
-        None
-    };
-
     let dc_init = |protocol: &str, ordered: Option<bool>| RTCDataChannelInit {
         ordered,
         protocol: Some(protocol.into()),
@@ -912,10 +852,6 @@ async fn run_connection<S: Signaling>(
         }
     }
 
-    pc.on_ice_connection_state_change(Box::new(|s| {
-        log::info!("ICE connection: {s}");
-        Box::pin(async {})
-    }));
     {
         let failed = failed.clone();
         pc.on_peer_connection_state_change(Box::new(move |s| {
@@ -977,23 +913,8 @@ async fn run_connection<S: Signaling>(
         .await
         .map(|d| d.sdp)
         .unwrap_or_default();
-    let mut candidates = local_candidates(&local_sdp);
-    // Which networks this PC is on, to tell the console's home addresses from the others.
-    let local_ips = crate::xbox_lan::candidate_ips(&candidates);
-    if !cfg.away {
-        // At home only this PC's own addresses are announced.
-        candidates.retain(|c| c.candidate.contains(" typ host"));
-    }
-    let mid = candidates.first().and_then(|c| c.sdp_mid.clone());
-    candidates.extend(own_candidates.into_iter().map(|candidate| IceCandidate {
-        candidate,
-        sdp_mid: mid.clone().or(Some(json!("0"))),
-        sdp_mline_index: Some(json!(0)),
-    }));
+    let candidates = local_candidates(&local_sdp);
     log::info!("local ICE candidates: {}", candidates.len());
-    for c in &candidates {
-        log::info!("  local candidate: {}", c.candidate);
-    }
 
     let answer = sig
         .exchange_sdp(limit_resolution(
@@ -1017,33 +938,11 @@ async fn run_connection<S: Signaling>(
         );
     }
 
-    let signalled = sig
+    let remote = sig
         .exchange_ice(candidates)
         .await
         .context("ICE exchange failed")?;
-    let lan = match (typed, search) {
-        (Some(ip), _) => Some(ip),
-        (None, Some(search)) => {
-            // Bounded twice over: the search stops by itself, and is not waited for longer.
-            match tokio::time::timeout(crate::xbox_lan::DISCOVERY_WAIT, search).await {
-                Ok(Ok(found)) => found.map(std::net::IpAddr::V4),
-                _ => None,
-            }
-        }
-        (None, None) => None,
-    };
-    let remote = crate::xbox_lan::remote_candidates(signalled, cfg.away, lan, &local_ips);
-    log::info!(
-        "console candidates to try: {} ({})",
-        remote.len(),
-        if cfg.away { "away from home" } else { "home network only" }
-    );
-    if remote.is_empty() {
-        // Nothing on the home network to try: say so now instead of after a long timeout.
-        bail!(unreachable_message(cfg.away, false));
-    }
     for c in &remote {
-        log::info!("  console candidate: {}", c.candidate.trim());
         if let Some(init) = remote_candidate(c) {
             if let Err(e) = pc.add_ice_candidate(init).await {
                 log::warn!("ignoring remote candidate {}: {e}", c.candidate);
@@ -1054,8 +953,8 @@ async fn run_connection<S: Signaling>(
     let mut stop_rx = shared.stop_tx.subscribe();
     tokio::select! {
         _ = handshake_done.notified() => {}
-        _ = failed.notified() => bail!(unreachable_message(cfg.away, false)),
-        _ = tokio::time::sleep(cfg.connect_timeout) => bail!(unreachable_message(cfg.away, true)),
+        _ = failed.notified() => bail!("Could not connect to your Xbox. Check that this PC and the console are on the same network."),
+        _ = tokio::time::sleep(cfg.connect_timeout) => bail!("Timed out connecting to your Xbox. Check that this PC and the console are on the same network."),
         _ = stop_rx.changed() => return Ok(()),
     }
 
@@ -1109,8 +1008,9 @@ async fn run_connection<S: Signaling>(
     shared.set(Phase::Connected, "Connected");
     repaint();
 
-    let period = Duration::from_micros(1_000_000 / cfg.input_hz.clamp(30, 250) as u64);
-    let mut input_tick = tokio::time::interval(period);
+    // 1 ms 基准节拍；真正发送由 shared.input_hz 决定，可随时切换（最高 1000 Hz）。
+    let mut input_tick = tokio::time::interval(Duration::from_millis(1));
+    let mut schedule = crate::input_timing::InputSchedule::default();
     input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut keepalive = tokio::time::interval(Duration::from_secs(30));
     keepalive.tick().await;
@@ -1126,7 +1026,10 @@ async fn run_connection<S: Signaling>(
         tokio::select! {
             _ = input_tick.tick() => {
                 let now = ms(start);
-                let frame = shared.frame();
+                if !schedule.due(start.elapsed().as_micros(), shared.input_hz.load(Ordering::Relaxed)) {
+                    continue;
+                }
+                let (frame, timing) = shared.prepare_frame();
                 let acks: Vec<FrameMeta> = {
                     let mut q = shared.acks.lock().unwrap();
                     let n = q.len().min(29);
@@ -1134,6 +1037,7 @@ async fn run_connection<S: Signaling>(
                 };
                 seq = seq.wrapping_add(1);
                 let p = packet::input_packet(seq, &acks, Some(&frame), now);
+                shared.handoff(timing);
                 if input.send(&Bytes::from(p)).await.is_err() {
                     bail!("Your Xbox closed the connection.");
                 }
@@ -1154,7 +1058,7 @@ async fn run_connection<S: Signaling>(
                         sender_ssrc: 1,
                         // LAN: don't hold the console back; its encoder picks what it can use
                         // (it settled around 16 Mbit/s at 1080p60 under a 25 Mbit/s cap).
-                        bitrate: 60_000_000.0,
+                        bitrate: shared.remb_bps.load(Ordering::Relaxed) as f32,
                         ssrcs: vec![media_ssrc],
                     }),
                 ];
@@ -1174,9 +1078,15 @@ async fn run_connection<S: Signaling>(
             _ = stats_tick.tick() => {
                 let f = shared.mapper.lock().unwrap().last_frame;
                 let mut rtp = Vec::new();
+                let mut best_rtt: Option<f64> = None;
                 for (_, s) in pc.get_stats().await.reports {
                     if let Ok(v) = serde_json::to_value(&s) {
                         let ty = v["type"].as_str().unwrap_or_default().to_string();
+                        if ty == "candidate-pair" {
+                            if let Some(r) = v["currentRoundTripTime"].as_f64() {
+                                best_rtt = Some(best_rtt.map_or(r, |b: f64| b.min(r)));
+                            }
+                        }
                         if ty == "transport" || ty == "inbound-rtp" {
                             rtp.push(format!(
                                 "{ty}{}: bytes={} packets={}",
@@ -1185,6 +1095,11 @@ async fn run_connection<S: Signaling>(
                             ));
                         }
                     }
+                }
+                if let Some(r) = best_rtt {
+                    shared
+                        .rtt_ms
+                        .store((r * 1000.0).round() as u32, Ordering::Relaxed);
                 }
                 log::info!(
                     "stats: input sent={} video frames={} pad buttons={:#06x} l=({:.2},{:.2}) r=({:.2},{:.2}) | {}",
@@ -1239,6 +1154,10 @@ async fn read_video(
         let now = ms(start) as u32;
         packets += 1;
         shared.video_packets.fetch_add(1, Ordering::Relaxed);
+        // 关掉画面：包照收（保持会话），但丢掉，不解码、不进队列。
+        if shared.video_off.load(Ordering::Relaxed) {
+            continue;
+        }
         if pkt.header.marker {
             frames += 1;
         }
@@ -1283,22 +1202,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_connection_at_home_points_to_the_two_settings_that_help() {
-        for timed_out in [false, true] {
-            let home = unreachable_message(false, timed_out);
-            assert!(home.contains("Xbox IP address") && home.contains("Play away from home"));
-            assert!(!home.contains(char::is_control) && !home.contains("  "));
-            let away = unreachable_message(true, timed_out);
-            assert!(!away.contains("Play away from home"));
-        }
-        assert!(unreachable_message(false, true).starts_with("Timed out"));
+    fn native_input_keeps_sided_bindings_slow_release_combos_and_suspend() {
+        use crate::profile::{Action, Binding, BindMode, Layer, Stick, WalkSettings, LayerTarget};
+        let b = |input:&str,action| Binding { input:input.into(),action,extra_actions:vec![],
+            walk:None,mode:BindMode::Hold,switch_layer:None,label:String::new() };
+        let mut p=crate::profile::builtin_profiles().remove(0);
+        p.mouse.enabled=false; p.layer_shortcuts.clear();
+        let mut walk=b("LAlt",Action::Walk);
+        walk.walk=Some(WalkSettings {stick:Stick::Left,magnitude:0.3});
+        let mut combo=b("V",Action::LeftThumb); combo.extra_actions.push(Action::RightThumb);
+        p.layers=vec![Layer {name:"Foot".into(),bindings:vec![b("W",Action::LeftStickUp),walk,
+            b("LShift",Action::LeftThumb),b("LCtrl",Action::RightShoulder),
+            b("Mouse3",Action::X),b("Mouse4",Action::Y),combo]},
+            Layer {name:"Car".into(),bindings:vec![b("Mouse3",Action::A)]}];
+        p.set_layer_shortcut("K",Some(LayerTarget::Next));
+        let s=Shared::new(Mapper::new(p)); let at=Instant::now();
+        s.native_event(at,|m,t| {m.press("W",t);m.press("LAlt",t);m.press("LShift",t);m.press("LCtrl",t);});
+        let f=s.frame(); assert!((f.ly+0.3).abs()<1e-5);
+        assert!(f.pressed(Action::LeftThumb) && f.pressed(Action::RightShoulder));
+        assert!(!f.pressed(Action::A));
+        s.native_reconcile_modifiers(crate::keys::LSHIFT | crate::keys::LCTRL);
+        assert_eq!(s.frame().ly,-1.0,"physical release must restore full movement without UI events");
+        s.native_event(at,|m,t| {m.press("Mouse3",t);m.press("Mouse4",t);m.press("V",t);});
+        let (f,batch)=s.prepare_frame();
+        for a in [Action::X,Action::Y,Action::LeftThumb,Action::RightThumb] {assert!(f.pressed(a));}
+        s.handoff(batch); assert!(s.input_timing().is_some());
+        s.set_mapping_enabled(false);
+        s.native_event(at,|m,t|m.press("Mouse3",t));
+        assert_eq!(s.frame(),PadFrame::default()); assert!(s.input_timing().is_none());
+        s.set_mapping_enabled(true); assert_eq!(s.frame(),PadFrame::default());
+        s.native_event(at,|m,t|m.press("K",t));
+        s.native_event(at,|m,t|m.press("Mouse3",t));
+        assert!(s.frame().pressed(Action::A));
     }
 
     #[test]
-    fn sessions_stay_on_the_home_network_unless_asked() {
-        let cfg = StreamConfig::default();
-        assert!(!cfg.away && !cfg.plain_sockets);
-        assert!(cfg.console_ip.is_empty() && cfg.console_name.is_empty());
+    fn suspension_neutralizes_finder_hold_toggle_taps_and_throttle_and_resume_starts_clean() {
+        use crate::profile::{builtin_profiles, Action, Binding, BindMode};
+        let mut p = builtin_profiles().remove(0);
+        p.layers.truncate(1);
+        p.layers[0].bindings = [("J", Action::A, BindMode::Hold),
+            ("K", Action::B, BindMode::Toggle), ("L", Action::X, BindMode::Tap),
+            ("W", Action::RightTrigger, BindMode::DoubleTapRamp)]
+            .into_iter().map(|(input, action, mode)| Binding { input: input.into(), action,
+                extra_actions: vec![], walk: None, mode, switch_layer: None, label: String::new() }).collect();
+        let shared = Shared::new(Mapper::new(p));
+        {
+            let mut m = shared.mapper.lock().unwrap();
+            for input in ["J", "K", "L", "W"] { m.press(input, 0.0); }
+        }
+        let active = shared.frame();
+        assert!(active.pressed(Action::A) && active.pressed(Action::B));
+        assert!(active.rt > 0.0);
+        *shared.finder.lock().unwrap() = Some(0.3);
+        assert_eq!(shared.frame().rx, 0.3);
+        shared.set_mapping_enabled(false);
+        assert!(shared.finder.lock().unwrap().is_none());
+        // The packet source stays neutral even if another producer tries to add stale input.
+        shared.mapper.lock().unwrap().press("J", shared.now_ms());
+        *shared.finder.lock().unwrap() = Some(0.4);
+        for _ in 0..20 { assert_eq!(shared.frame(), PadFrame::default()); }
+        shared.set_mapping_enabled(true);
+        assert_eq!(shared.frame(), PadFrame::default());
+        shared.mapper.lock().unwrap().press("J", shared.now_ms());
+        assert!(shared.frame().pressed(Action::A));
+        shared.mapper.lock().unwrap().release("J");
+        assert_eq!(shared.frame(), PadFrame::default());
     }
 
     #[test]

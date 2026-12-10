@@ -187,7 +187,7 @@ pub mod motion {
                     time: Some(i as f64 * 0.01),
                     ..Default::default()
                 };
-                let _ = ctx.run_ui(input, |ui| {
+                let _ = crate::test_frame(&ctx, input, |ui| {
                     // Off for two frames, then on.
                     seen.push(flag(ui.ctx(), id, i >= 2, FAST));
                 });
@@ -277,6 +277,11 @@ pub fn install(ctx: &egui::Context) {
     );
     add(
         &mut fonts,
+        "noto",
+        include_bytes!("../assets/fonts/NotoSansSC-Regular.ttf"),
+    );
+    add(
+        &mut fonts,
         "jetbrains",
         include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
     );
@@ -287,7 +292,7 @@ pub fn install(ctx: &egui::Context) {
         .cloned()
         .unwrap_or_default();
     let with_fallback = |first: &str| {
-        let mut v = vec![first.to_string()];
+        let mut v = vec![first.to_string(), "noto".to_string()];
         v.extend(fallback.iter().cloned());
         v
     };
@@ -306,6 +311,17 @@ pub fn install(ctx: &egui::Context) {
     fonts
         .families
         .insert(family("display"), with_fallback("unbounded"));
+    // Use the installed Windows emoji font for the sponsor message only. It is
+    // loaded locally, never redistributed with the application's assets.
+    let mut support_fonts = with_fallback("onest");
+    #[cfg(windows)]
+    if let Some(windows_dir) = std::env::var_os("WINDIR") {
+        if let Ok(bytes) = std::fs::read(std::path::PathBuf::from(windows_dir).join("Fonts/seguiemj.ttf")) {
+            fonts.font_data.insert("support-system-emoji".into(), Arc::new(FontData::from_owned(bytes)));
+            support_fonts.push("support-system-emoji".into());
+        }
+    }
+    fonts.families.insert(family("support"), support_fonts);
     ctx.set_fonts(fonts);
 
     let mut v = egui::Visuals::light();
@@ -370,36 +386,33 @@ pub fn install(ctx: &egui::Context) {
 
 // ---------------------------------------------------------------------------- layout pieces
 
-/// Our mark: a red key with a little mouse on it.
+fn logo_size(ui: &Ui) -> Vec2 {
+    let text_width = ui.painter()
+        .layout_no_wrap(crate::i18n::t("X流柄").to_string(), bold(19.0), INK)
+        .size().x;
+    vec2(28.0 + 8.0 + text_width, 30.0)
+}
+
+/// The release logo uses the same supplied artwork as the executable and taskbar.
 pub fn logo(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(126.0, 30.0), Sense::hover());
+    let size = logo_size(ui);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    resp.on_hover_text(crate::i18n::t("Xbox 串流 + 键鼠映射手柄"));
+    let logo_id = egui::Id::unique("xstreampad-brand-logo");
+    let cached = ui.ctx().data(|data| data.get_temp::<egui::TextureHandle>(logo_id));
+    // Loading a texture also locks the egui context: do it outside data/data_mut.
+    let texture = cached.unwrap_or_else(|| {
+        let texture = ui.ctx().load_texture("xstreampad-brand-logo", crate::branding::logo_image(), egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|data| data.insert_temp(logo_id, texture.clone()));
+        texture
+    });
     let p = ui.painter();
     let icon = Rect::from_min_size(rect.left_top() + vec2(0.0, 1.0), vec2(28.0, 28.0));
-    p.rect_filled(
-        icon.translate(vec2(0.0, 2.0)),
-        CornerRadius::same(7),
-        SIGNAL_EDGE,
-    );
-    p.rect_filled(icon, CornerRadius::same(7), SIGNAL);
-    let m = Rect::from_center_size(icon.center(), vec2(11.0, 16.0));
-    p.rect(
-        m,
-        CornerRadius::same(5),
-        INK,
-        Stroke::NONE,
-        StrokeKind::Inside,
-    );
-    p.line_segment(
-        [
-            pos2(m.center().x, m.top() + 3.0),
-            pos2(m.center().x, m.top() + 7.0),
-        ],
-        Stroke::new(1.6, KEY),
-    );
+    p.image(texture.id(), icon, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     p.text(
         pos2(icon.right() + 8.0, rect.center().y),
         Align2::LEFT_CENTER,
-        "XMouse",
+        crate::i18n::t("X流柄"),
         bold(19.0),
         INK,
     );
@@ -429,7 +442,7 @@ pub fn top_bar(ui: &mut Ui, back: Option<&str>, right: Option<String>, back_fade
             });
             let center = rect.center();
             let mut child = ui.new_child(
-                egui::UiBuilder::new().max_rect(Rect::from_center_size(center, vec2(126.0, 30.0))),
+                egui::UiBuilder::new().max_rect(Rect::from_center_size(center, logo_size(ui))),
             );
             logo(&mut child);
             if let Some(r) = right {
@@ -476,7 +489,7 @@ pub fn status_bar(ui: &mut Ui, status: &str) {
 pub fn back_pill(ui: &mut Ui, label: &str) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), bold(15.0), INK);
+        .layout_no_wrap(crate::i18n::t(label).to_string(), bold(15.0), INK);
     let size = vec2(galley.size().x + 50.0, 38.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let (hover, press) = hover_press(ui, &resp, true);
@@ -525,10 +538,10 @@ fn hover_press(ui: &Ui, resp: &Response, enabled: bool) -> (f32, f32) {
 pub fn title(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.add_space(22.0);
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new(title).font(display(34.0)).color(INK));
+        ui.label(RichText::new(crate::i18n::t(title)).font(display(34.0)).color(INK));
         if !subtitle.is_empty() {
             ui.add_space(2.0);
-            ui.label(RichText::new(subtitle).font(body(17.0)).color(MUTED));
+            ui.label(RichText::new(crate::i18n::t(subtitle)).font(body(17.0)).color(MUTED));
         }
     });
     ui.add_space(14.0);
@@ -540,7 +553,7 @@ pub fn section(ui: &mut Ui, label: &str) {
     ui.horizontal(|ui| {
         ui.add_space(14.0);
         ui.label(
-            RichText::new(spaced_upper(label))
+            RichText::new(spaced_upper(crate::i18n::t(label)))
                 .font(mono(12.5))
                 .color(LABEL),
         );
@@ -658,10 +671,10 @@ pub fn row(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         let color = if opts.danger { SIGNAL_TEXT } else { INK };
-                        ui.label(RichText::new(title).font(bold(16.0)).color(color));
+                        ui.label(RichText::new(crate::i18n::t(title)).font(bold(16.0)).color(color));
                         if !sub.is_empty() {
                             ui.add(
-                                egui::Label::new(RichText::new(sub).font(body(14.0)).color(MUTED))
+                                egui::Label::new(RichText::new(crate::i18n::t(sub)).font(body(14.0)).color(MUTED))
                                     .wrap(),
                             );
                         }
@@ -717,6 +730,22 @@ pub fn control_row(
     sub: &str,
     right: impl FnOnce(&mut Ui),
 ) -> Response {
+    control_row_with_help(ui, first, title, right, |ui| {
+        if !sub.is_empty() {
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(RichText::new(crate::i18n::t(sub)).font(body(14.0)).color(MUTED)).wrap());
+        }
+    })
+}
+
+/// A settings row whose explanation can include widgets such as keyboard keycaps.
+pub fn control_row_with_help(
+    ui: &mut Ui,
+    first: bool,
+    title: &str,
+    right: impl FnOnce(&mut Ui),
+    help: impl FnOnce(&mut Ui),
+) -> Response {
     if !first {
         divider(ui);
     }
@@ -735,7 +764,7 @@ pub fn control_row(
                     // shrinks to fit it in a narrow window).
                     let title_w = ui
                         .painter()
-                        .layout_no_wrap(title.to_string(), bold(16.0), INK)
+                        .layout_no_wrap(crate::i18n::t(title).to_string(), bold(16.0), INK)
                         .size()
                         .x;
                     let total = ui.available_width();
@@ -746,16 +775,13 @@ pub fn control_row(
                     right(ui);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(
-                            egui::Label::new(RichText::new(title).font(bold(16.0)).color(INK))
+                            egui::Label::new(RichText::new(crate::i18n::t(title)).font(bold(16.0)).color(INK))
                                 .truncate(),
                         );
                     });
                 },
             );
-            if !sub.is_empty() {
-                ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(sub).font(body(14.0)).color(MUTED)).wrap());
-            }
+            help(ui);
         })
         .response
 }
@@ -785,7 +811,7 @@ pub fn keycap_sized(
     red: bool,
     clickable: bool,
 ) -> Response {
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, INK);
+    let galley = ui.painter().layout_no_wrap(crate::i18n::t(label).to_string(), font, INK);
     let w = (galley.size().x + 18.0).max(height);
     let (rect, resp) = ui.allocate_exact_size(
         vec2(w, height + 3.0),
@@ -852,7 +878,7 @@ pub fn button3d(
 ) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), bold(17.0), INK);
+        .layout_no_wrap(crate::i18n::t(label).to_string(), bold(17.0), INK);
     let w = width.max(galley.size().x + 52.0);
     let h = 48.0;
     let (rect, resp) = ui.allocate_exact_size(
@@ -1087,7 +1113,7 @@ pub fn centered_row(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
 pub fn small_link(ui: &mut Ui, label: &str) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), bold(14.5), INK);
+        .layout_no_wrap(crate::i18n::t(label).to_string(), bold(14.5), INK);
     let size = galley.size();
     let (rect, resp) = ui.allocate_exact_size(size + vec2(0.0, 2.0), Sense::click());
     let (hover, press) = hover_press(ui, &resp, true);
@@ -1104,20 +1130,20 @@ pub fn small_link(ui: &mut Ui, label: &str) -> Response {
 
 /// The one style for explanations and secondary lines.
 pub fn hint(ui: &mut Ui, t: &str) {
-    ui.label(RichText::new(t).font(body(14.0)).color(MUTED));
+    ui.label(RichText::new(crate::i18n::t(t)).font(body(14.0)).color(MUTED));
 }
 
 /// [`hint`] lined up with the text inside the cards above and below it.
 pub fn hint_indented(ui: &mut Ui, t: &str) {
     ui.horizontal(|ui| {
         ui.add_space(14.0);
-        ui.add(egui::Label::new(RichText::new(t).font(body(14.0)).color(MUTED)).wrap());
+        ui.add(egui::Label::new(RichText::new(crate::i18n::t(t)).font(body(14.0)).color(MUTED)).wrap());
     });
 }
 
 /// The one style for "that went wrong" lines.
 pub fn error_text(ui: &mut Ui, t: &str) {
-    ui.add(egui::Label::new(RichText::new(t).font(medium(14.0)).color(SIGNAL_TEXT)).wrap());
+    ui.add(egui::Label::new(RichText::new(crate::i18n::t(t)).font(medium(14.0)).color(SIGNAL_TEXT)).wrap());
 }
 
 /// A calm "working on it" ring: a quarter arc going round a faint track.
@@ -1183,7 +1209,7 @@ pub fn segmented(
     let parts: Vec<_> = items
         .iter()
         .map(|(label, badge)| {
-            let g = ui.painter().layout_no_wrap(label.clone(), bold(15.0), INK);
+            let g = ui.painter().layout_no_wrap(crate::i18n::t(label).to_string(), bold(15.0), INK);
             let b = badge
                 .as_ref()
                 .map(|b| ui.painter().layout_no_wrap(b.clone(), mono(12.0), INK));
@@ -1306,21 +1332,37 @@ pub fn key_button(ui: &mut Ui, label: &str) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// − value + ; returns -1, 0 or +1.
-pub fn stepper(ui: &mut Ui, value: &str) -> i32 {
-    let mut d = 0;
-    // right-to-left layouts add items from the right
+/// Numeric setting: −, editable value, +. A typed value commits on Enter or focus loss.
+pub fn number_stepper(
+    ui: &mut Ui,
+    value: &mut f32,
+    by: f32,
+    range: std::ops::RangeInclusive<f32>,
+    decimals: usize,
+    suffix: &str,
+) -> bool {
+    let before = *value;
+    let round = |v: f32| {
+        let scale = 10.0f32.powi(decimals as i32);
+        (v.clamp(*range.start(), *range.end()) * scale).round() / scale
+    };
+    // Settings rows place controls from right to left.
     if key_button(ui, "+").clicked() {
-        d = 1;
+        *value = round(*value + by);
     }
     ui.add_sized(
         [96.0, 40.0],
-        egui::Label::new(RichText::new(value).font(bold(18.0)).color(INK)),
-    );
+        egui::DragValue::new(value)
+            .speed(by)
+            .range(range.clone())
+            .fixed_decimals(decimals)
+            .suffix(suffix)
+            .update_while_editing(false),
+    ).on_hover_text(crate::i18n::t("点击数值直接输入，按 Enter 确认。"));
     if key_button(ui, "−").clicked() {
-        d = -1;
+        *value = round(*value - by);
     }
-    d
+    *value != before
 }
 
 /// "Label **Value** ▾" text that opens a menu. Returns the response to attach a popup to.
@@ -1400,7 +1442,7 @@ pub fn inline_picker_suffix(
 pub fn play_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), display(34.0), INK);
+        .layout_no_wrap(crate::i18n::t(label).to_string(), display(34.0), INK);
     let w = (galley.size().x + 90.0).max(200.0);
     let h = 84.0;
     let (rect, resp) = ui.allocate_exact_size(
@@ -1457,7 +1499,7 @@ pub fn live_frame(ctx: &egui::Context) {
 pub fn pad_chip(ui: &mut Ui, label: &str) {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), bold(13.0), INK);
+        .layout_no_wrap(crate::i18n::t(label).to_string(), bold(13.0), INK);
     let w = (galley.size().x + 16.0).max(30.0);
     let (rect, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
     ui.painter().rect(
@@ -1489,7 +1531,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = None;
-        let _ = ctx.run_ui(input, |ui| out = Some(add(ui)));
+        let _ = crate::test_frame(&ctx, input, |ui| out = Some(add(ui)));
         out.unwrap()
     }
 
@@ -1548,6 +1590,52 @@ mod tests {
     }
 
     #[test]
+    fn numeric_stepper_accepts_typed_values_and_clamps_buttons() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let draw = |value: &mut f32, time: f64, events| {
+            frame(&ctx, time, events, |ui| {
+                ui.allocate_ui_with_layout(vec2(320.0, 44.0), Layout::right_to_left(Align::Center), |ui| {
+                    let right = ui.cursor().right_top();
+                    let gap = ui.spacing().item_spacing.x;
+                    let plus = right + vec2(-22.0, 22.0);
+                    let field = right + vec2(-44.0 - gap - 48.0, 22.0);
+                    let minus = right + vec2(-44.0 - gap - 96.0 - gap - 22.0, 22.0);
+                    let changed = number_stepper(ui, value, 0.02, 0.05..=2.0, 2, "");
+                    (changed, [plus, field, minus])
+                }).inner
+            })
+        };
+        let mut value = 0.42;
+        let (_, [plus, field, minus]) = draw(&mut value, 0.0, vec![]);
+        draw(&mut value, 0.01, vec![egui::Event::PointerMoved(plus)]);
+        draw(&mut value, 0.02, vec![button(plus, true)]);
+        assert!(draw(&mut value, 0.03, vec![button(plus, false)]).0);
+        assert!((value - 0.44).abs() < 0.00001);
+        draw(&mut value, 0.10, vec![egui::Event::PointerMoved(field)]);
+        draw(&mut value, 0.11, vec![button(field, true)]);
+        draw(&mut value, 0.12, vec![button(field, false)]);
+        let key = |key, modifiers| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers,
+        };
+        draw(&mut value, 0.13, vec![key(egui::Key::A, egui::Modifiers::CTRL)]);
+        draw(&mut value, 0.14, vec![egui::Event::Text("0.76".into())]);
+        assert!((value - 0.44).abs() < 0.00001, "typing waits for confirmation");
+        assert!(draw(&mut value, 0.15, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]).0);
+        assert!((value - 0.76).abs() < 0.00001);
+        value = 2.0;
+        draw(&mut value, 1.0, vec![egui::Event::PointerMoved(plus)]);
+        draw(&mut value, 1.01, vec![button(plus, true)]);
+        assert!(!draw(&mut value, 1.02, vec![button(plus, false)]).0);
+        assert_eq!(value, 2.0);
+        value = 0.05;
+        draw(&mut value, 2.0, vec![egui::Event::PointerMoved(minus)]);
+        draw(&mut value, 2.01, vec![button(minus, true)]);
+        assert!(!draw(&mut value, 2.02, vec![button(minus, false)]).0);
+        assert_eq!(value, 0.05);
+    }
+
+    #[test]
     fn a_disabled_button_does_not_click() {
         let ctx = egui::Context::default();
         install(&ctx);
@@ -1592,4 +1680,15 @@ mod tests {
         let mid = mix(Color32::from_rgb(0, 0, 0), Color32::from_rgb(200, 100, 50), 0.5);
         assert_eq!(mid, Color32::from_rgb(100, 50, 25));
     }
+}
+
+/// Localize shipped names for display, and preserve the saved value until edited.
+pub fn named_text_field(ui: &mut Ui, value: &mut String, width: f32, hint: &str) -> Response {
+    let mut display = crate::i18n::binding_name(value).into_owned();
+    let response = text_field(ui, egui::TextEdit::singleline(&mut display)
+        .hint_text(hint).desired_width(width).font(medium(15.0)));
+    if response.changed() {
+        *value = display;
+    }
+    response
 }
