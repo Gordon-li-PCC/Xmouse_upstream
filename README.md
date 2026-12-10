@@ -162,6 +162,18 @@ XMouse is licensed under [CC BY-NC-SA 4.0](LICENSE) (Creative Commons Attributio
 - **You can't** sell it or anything made from it.
 - **Anything you make from it** has to give credit and be shared under this same license, so it stays open.
 
+## Copyright & Attribution
+
+Copyright © 2026 thedarkcr0w. All rights reserved subject to the [CC BY-NC-SA 4.0](LICENSE) license.
+
+Any publicly distributed fork, modification, or derivative of XMouse must provide appropriate credit to the original author.
+
+- **Original project:** XMouse
+- **Original author:** thedarkcr0w
+- **Original repository:** https://github.com/thedarkcr0w/Xmouse
+
+Attribution must be retained in a reasonable and accessible manner. Commercial use requires prior written permission from the copyright holder.
+
 ## Not affiliated
 
 XMouse is an independent project for playing your own console at home. It isn't made, endorsed or supported by Microsoft, Sony Interactive Entertainment, NVIDIA, AMD or any game publisher. AMD FSR frame generation and NVIDIA DLSS frame generation are not part of XMouse: their files are downloaded from AMD's and NVIDIA's own GitHub pages, only when you ask, under their makers' licences. AMD, FidelityFX and FSR are trademarks of Advanced Micro Devices, Inc. NVIDIA, GeForce RTX and DLSS are trademarks of NVIDIA Corporation. Xbox is a trademark of Microsoft. PlayStation, PS5, PS4 and DualSense are trademarks of Sony Interactive Entertainment. Game names and screenshots belong to their owners.
