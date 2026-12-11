@@ -187,10 +187,11 @@ pub mod motion {
                     time: Some(i as f64 * 0.01),
                     ..Default::default()
                 };
-                let _ = ctx.run_ui(input, |ui| {
+                let mut output = ctx.run_ui(input, |ui| {
                     // Off for two frames, then on.
                     seen.push(flag(ui.ctx(), id, i >= 2, FAST));
                 });
+                output.textures_delta.clear(); // Headless tests have no renderer.
             }
             assert_eq!(seen[0], 0.0, "first sight: no animation");
             assert_eq!(seen[1], 0.0);
@@ -244,7 +245,8 @@ pub fn mono(size: f32) -> FontId {
 }
 
 pub fn text(t: impl Into<String>, font: FontId, color: Color32) -> RichText {
-    RichText::new(t).font(font).color(color)
+    let t: String = t.into();
+    RichText::new(crate::i18n::text(t)).font(font).color(color)
 }
 
 /// Install fonts and visuals.
@@ -281,13 +283,18 @@ pub fn install(ctx: &egui::Context) {
         include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
     );
 
+    add(
+        &mut fonts,
+        "noto-sc",
+        include_bytes!("../assets/fonts/NotoSansSC-Regular.ttf"),
+    );
     let fallback: Vec<String> = fonts
         .families
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
     let with_fallback = |first: &str| {
-        let mut v = vec![first.to_string()];
+        let mut v = vec![first.to_string(), "noto-sc".to_string()];
         v.extend(fallback.iter().cloned());
         v
     };
@@ -399,7 +406,7 @@ pub fn logo(ui: &mut Ui) {
     p.text(
         pos2(icon.right() + 8.0, rect.center().y),
         Align2::LEFT_CENTER,
-        "XMouse",
+        crate::i18n::text("XMouse"),
         bold(19.0),
         INK,
     );
@@ -436,7 +443,7 @@ pub fn top_bar(ui: &mut Ui, back: Option<&str>, right: Option<String>, back_fade
                 ui.painter().text(
                     pos2(rect.right(), center.y),
                     Align2::RIGHT_CENTER,
-                    r,
+                    crate::i18n::text(r),
                     mono(12.0),
                     LABEL,
                 );
@@ -466,7 +473,7 @@ pub fn status_bar(ui: &mut Ui, status: &str) {
             ui.painter().with_clip_rect(r).text(
                 pos2(r.left(), r.center().y),
                 Align2::LEFT_CENTER,
-                status,
+                crate::i18n::text(status),
                 mono(12.0),
                 INK,
             );
@@ -476,7 +483,7 @@ pub fn status_bar(ui: &mut Ui, status: &str) {
 pub fn back_pill(ui: &mut Ui, label: &str) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), bold(15.0), INK);
+        .layout_no_wrap(crate::i18n::text(label.to_string()), bold(15.0), INK);
     let size = vec2(galley.size().x + 50.0, 38.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let (hover, press) = hover_press(ui, &resp, true);
@@ -525,10 +532,10 @@ fn hover_press(ui: &Ui, resp: &Response, enabled: bool) -> (f32, f32) {
 pub fn title(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.add_space(22.0);
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new(title).font(display(34.0)).color(INK));
+        ui.label(RichText::new(crate::i18n::text(title)).font(display(34.0)).color(INK));
         if !subtitle.is_empty() {
             ui.add_space(2.0);
-            ui.label(RichText::new(subtitle).font(body(17.0)).color(MUTED));
+            ui.label(RichText::new(crate::i18n::text(subtitle)).font(body(17.0)).color(MUTED));
         }
     });
     ui.add_space(14.0);
@@ -540,7 +547,7 @@ pub fn section(ui: &mut Ui, label: &str) {
     ui.horizontal(|ui| {
         ui.add_space(14.0);
         ui.label(
-            RichText::new(spaced_upper(label))
+            RichText::new(crate::i18n::text(spaced_upper(label)))
                 .font(mono(12.5))
                 .color(LABEL),
         );
@@ -549,7 +556,20 @@ pub fn section(ui: &mut Ui, label: &str) {
 }
 
 fn spaced_upper(s: &str) -> String {
-    s.to_uppercase()
+    crate::i18n::text(s).to_uppercase()
+}
+
+/// Both language names remain recognisable regardless of the selected language.
+pub fn language_selector(ui: &mut Ui, english: &mut bool) -> bool {
+    let items = [("中文".to_string(), None), ("English".to_string(), None)];
+    if let Some(index) = segmented(ui, "interface-language", &items, usize::from(*english)) {
+        let next = index == 1;
+        if next != *english {
+            *english = next;
+            return true;
+        }
+    }
+    false
 }
 
 /// A keycap card: light fill, thin edge and a thicker bottom edge.
@@ -658,10 +678,10 @@ pub fn row(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         let color = if opts.danger { SIGNAL_TEXT } else { INK };
-                        ui.label(RichText::new(title).font(bold(16.0)).color(color));
+                        ui.label(RichText::new(crate::i18n::text(title)).font(bold(16.0)).color(color));
                         if !sub.is_empty() {
                             ui.add(
-                                egui::Label::new(RichText::new(sub).font(body(14.0)).color(MUTED))
+                                egui::Label::new(RichText::new(crate::i18n::text(sub)).font(body(14.0)).color(MUTED))
                                     .wrap(),
                             );
                         }
@@ -735,7 +755,7 @@ pub fn control_row(
                     // shrinks to fit it in a narrow window).
                     let title_w = ui
                         .painter()
-                        .layout_no_wrap(title.to_string(), bold(16.0), INK)
+                        .layout_no_wrap(crate::i18n::text(title.to_string()), bold(16.0), INK)
                         .size()
                         .x;
                     let total = ui.available_width();
@@ -746,7 +766,7 @@ pub fn control_row(
                     right(ui);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(
-                            egui::Label::new(RichText::new(title).font(bold(16.0)).color(INK))
+                            egui::Label::new(RichText::new(crate::i18n::text(title)).font(bold(16.0)).color(INK))
                                 .truncate(),
                         );
                     });
@@ -754,7 +774,7 @@ pub fn control_row(
             );
             if !sub.is_empty() {
                 ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(sub).font(body(14.0)).color(MUTED)).wrap());
+                ui.add(egui::Label::new(RichText::new(crate::i18n::text(sub)).font(body(14.0)).color(MUTED)).wrap());
             }
         })
         .response
@@ -785,7 +805,7 @@ pub fn keycap_sized(
     red: bool,
     clickable: bool,
 ) -> Response {
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, INK);
+    let galley = ui.painter().layout_no_wrap(crate::i18n::text(label.to_string()), font, INK);
     let w = (galley.size().x + 18.0).max(height);
     let (rect, resp) = ui.allocate_exact_size(
         vec2(w, height + 3.0),
@@ -852,7 +872,7 @@ pub fn button3d(
 ) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), bold(17.0), INK);
+        .layout_no_wrap(crate::i18n::text(label.to_string()), bold(17.0), INK);
     let w = width.max(galley.size().x + 52.0);
     let h = 48.0;
     let (rect, resp) = ui.allocate_exact_size(
@@ -1003,7 +1023,7 @@ pub fn slider_f32(
     let (lo, hi) = (*range.start(), *range.end());
     ui.add_sized(
         [62.0, 22.0],
-        egui::Label::new(RichText::new(fmt(*v)).font(mono(13.5)).color(INK)),
+        egui::Label::new(RichText::new(crate::i18n::text(fmt(*v))).font(mono(13.5)).color(INK)),
     );
     let (_, new) = knob_slider(ui, (*v - lo) / (hi - lo));
     if let Some(t) = new {
@@ -1026,7 +1046,7 @@ pub fn slider_u32(
     let (lo, hi) = (*range.start() as f32, *range.end() as f32);
     ui.add_sized(
         [86.0, 22.0],
-        egui::Label::new(RichText::new(fmt(*v)).font(mono(13.5)).color(INK)),
+        egui::Label::new(RichText::new(crate::i18n::text(fmt(*v))).font(mono(13.5)).color(INK)),
     );
     let (_, new) = knob_slider(ui, (*v as f32 - lo) / (hi - lo));
     if let Some(t) = new {
@@ -1087,7 +1107,7 @@ pub fn centered_row(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
 pub fn small_link(ui: &mut Ui, label: &str) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), bold(14.5), INK);
+        .layout_no_wrap(crate::i18n::text(label.to_string()), bold(14.5), INK);
     let size = galley.size();
     let (rect, resp) = ui.allocate_exact_size(size + vec2(0.0, 2.0), Sense::click());
     let (hover, press) = hover_press(ui, &resp, true);
@@ -1104,20 +1124,20 @@ pub fn small_link(ui: &mut Ui, label: &str) -> Response {
 
 /// The one style for explanations and secondary lines.
 pub fn hint(ui: &mut Ui, t: &str) {
-    ui.label(RichText::new(t).font(body(14.0)).color(MUTED));
+    ui.label(RichText::new(crate::i18n::text(t)).font(body(14.0)).color(MUTED));
 }
 
 /// [`hint`] lined up with the text inside the cards above and below it.
 pub fn hint_indented(ui: &mut Ui, t: &str) {
     ui.horizontal(|ui| {
         ui.add_space(14.0);
-        ui.add(egui::Label::new(RichText::new(t).font(body(14.0)).color(MUTED)).wrap());
+        ui.add(egui::Label::new(RichText::new(crate::i18n::text(t)).font(body(14.0)).color(MUTED)).wrap());
     });
 }
 
 /// The one style for "that went wrong" lines.
 pub fn error_text(ui: &mut Ui, t: &str) {
-    ui.add(egui::Label::new(RichText::new(t).font(medium(14.0)).color(SIGNAL_TEXT)).wrap());
+    ui.add(egui::Label::new(RichText::new(crate::i18n::text(t)).font(medium(14.0)).color(SIGNAL_TEXT)).wrap());
 }
 
 /// A calm "working on it" ring: a quarter arc going round a faint track.
@@ -1183,10 +1203,10 @@ pub fn segmented(
     let parts: Vec<_> = items
         .iter()
         .map(|(label, badge)| {
-            let g = ui.painter().layout_no_wrap(label.clone(), bold(15.0), INK);
+            let g = ui.painter().layout_no_wrap(crate::i18n::text(label.clone()), bold(15.0), INK);
             let b = badge
                 .as_ref()
-                .map(|b| ui.painter().layout_no_wrap(b.clone(), mono(12.0), INK));
+                .map(|b| ui.painter().layout_no_wrap(crate::i18n::text(b.clone()), mono(12.0), INK));
             let w = g.size().x + 28.0 + b.as_ref().map(|g| g.size().x + 18.0).unwrap_or(0.0);
             (g, b, w)
         })
@@ -1302,7 +1322,7 @@ pub fn key_button(ui: &mut Ui, label: &str) -> Response {
         Stroke::new(1.5, MUTED),
         StrokeKind::Inside,
     );
-    p.text(top.center(), Align2::CENTER_CENTER, label, bold(20.0), INK);
+    p.text(top.center(), Align2::CENTER_CENTER, crate::i18n::text(label), bold(20.0), INK);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -1315,7 +1335,7 @@ pub fn stepper(ui: &mut Ui, value: &str) -> i32 {
     }
     ui.add_sized(
         [96.0, 40.0],
-        egui::Label::new(RichText::new(value).font(bold(18.0)).color(INK)),
+        egui::Label::new(RichText::new(crate::i18n::text(value)).font(bold(18.0)).color(INK)),
     );
     if key_button(ui, "−").clicked() {
         d = -1;
@@ -1339,7 +1359,7 @@ pub fn inline_picker_suffix(
     let mut job = egui::text::LayoutJob::default();
     if !label.is_empty() {
         job.append(
-            &format!("{label} "),
+            &crate::i18n::text(&format!("{label} ")),
             0.0,
             egui::TextFormat {
                 font_id: body(size),
@@ -1349,7 +1369,7 @@ pub fn inline_picker_suffix(
         );
     }
     job.append(
-        value,
+        &crate::i18n::text(value),
         0.0,
         egui::TextFormat {
             font_id: bold(size),
@@ -1360,7 +1380,7 @@ pub fn inline_picker_suffix(
     let main = ui.painter().layout_job(job);
     let tail = ui
         .painter()
-        .layout_no_wrap(suffix.to_string(), body(size), MUTED);
+        .layout_no_wrap(crate::i18n::text(suffix.to_string()), body(size), MUTED);
     let arrow_w = size * 1.1;
     let w = main.size().x + arrow_w + tail.size().x;
     let h = main.size().y.max(tail.size().y);
@@ -1400,7 +1420,7 @@ pub fn inline_picker_suffix(
 pub fn play_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), display(34.0), INK);
+        .layout_no_wrap(crate::i18n::text(label.to_string()), display(34.0), INK);
     let w = (galley.size().x + 90.0).max(200.0);
     let h = 84.0;
     let (rect, resp) = ui.allocate_exact_size(
@@ -1457,7 +1477,7 @@ pub fn live_frame(ctx: &egui::Context) {
 pub fn pad_chip(ui: &mut Ui, label: &str) {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), bold(13.0), INK);
+        .layout_no_wrap(crate::i18n::text(label.to_string()), bold(13.0), INK);
     let w = (galley.size().x + 16.0).max(30.0);
     let (rect, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
     ui.painter().rect(
@@ -1489,7 +1509,8 @@ mod tests {
             ..Default::default()
         };
         let mut out = None;
-        let _ = ctx.run_ui(input, |ui| out = Some(add(ui)));
+        let mut output = ctx.run_ui(input, |ui| out = Some(add(ui)));
+        output.textures_delta.clear(); // Headless tests have no renderer.
         out.unwrap()
     }
 
@@ -1582,6 +1603,34 @@ mod tests {
         draw(0.02, vec![button(at, true)]);
         let (_, clicked) = draw(0.03, vec![button(at, false)]);
         assert!(matches!(clicked, Some(1) | Some(2)), "got {clicked:?}");
+    }
+
+    #[test]
+    fn language_selector_switches_in_both_directions_and_ignores_selected_option() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let draw = |time, events, english: &mut bool| {
+            frame(&ctx, time, events, |ui| {
+                let origin = ui.next_widget_position();
+                let changed = language_selector(ui, english);
+                (origin, changed, *english)
+            })
+        };
+        let mut english = false;
+        let (origin, changed, _) = draw(0.0, vec![], &mut english);
+        assert!(!changed);
+        let chinese = origin + vec2(20.0, 22.0);
+        let en = origin + vec2(100.0, 22.0);
+        draw(0.01, vec![egui::Event::PointerMoved(en)], &mut english);
+        draw(0.02, vec![button(en, true)], &mut english);
+        let (_, changed, selected) = draw(0.03, vec![button(en, false)], &mut english);
+        assert!(changed && selected);
+        draw(0.04, vec![button(en, true)], &mut english);
+        assert!(!draw(0.05, vec![button(en, false)], &mut english).1);
+        draw(0.06, vec![egui::Event::PointerMoved(chinese)], &mut english);
+        draw(0.07, vec![button(chinese, true)], &mut english);
+        let (_, changed, selected) = draw(0.08, vec![button(chinese, false)], &mut english);
+        assert!(changed && !selected);
     }
 
     #[test]

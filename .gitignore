@@ -9,6 +9,8 @@ dist/
 # Notes and docs (kept local), except the README
 *.md
 !README.md
+!docs/localization.md
+!docs/localization-changelog.md
 
 # Logs and local tools
 *.log

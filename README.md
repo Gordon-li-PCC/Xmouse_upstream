@@ -34,6 +34,31 @@ One small Windows app. Pick your console, press Play, and its picture and sound 
 
 ## Getting started
 
+### Interface language
+
+XMouse supports Simplified Chinese and English. Open **More → Language → Interface language**
+(**设置 → 语言 → 界面语言**) and choose **中文** or **English**. The interface changes immediately
+and remembers your choice. New installations and settings without a language preference start
+in Simplified Chinese. See [localization notes](docs/localization.md) and the
+[change log](docs/localization-changelog.md) for implementation and verification details.
+
+The home page also includes the account / console status card from XStreamPad 1.1.0,
+with a settings shortcut and controller-profile selector. Its labels follow the selected language.
+
+### Controller combinations
+
+In **Keys**, select a keyboard key or mouse button, choose **Combinations**, and select at
+least two controller buttons before **Apply combination**. In **List** view, the same entry
+is in the **Controller** menu. For example, one key can send **LB + RB** together.
+**Combined buttons** lets you add, remove or clear extra buttons on an existing binding.
+All selected buttons share the binding's Hold, Tap, Toggle or Turbo mode; wheel inputs send
+complete tap pulses. Cancel leaves the binding unchanged. Existing profiles remain compatible;
+combinations add an optional extraActions array to the existing primary action.
+
+中文：在“按键表”选择键盘键或鼠标键，进入“组合键”，勾选至少两个手柄按键后点击
+“应用组合键”。列表视图的入口位于“手柄”下拉菜单。“组合按键”支持增减或清除附加按键。
+例如一个键同时触发 LB + RB；所有动作共用按住、轻按、切换或连发模式。
+
 **Download** `XMouse.exe` from [Releases](../../releases) and run it. There's nothing to install. The first time, XMouse asks which console you play on.
 
 <div align="center">

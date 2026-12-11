@@ -290,7 +290,7 @@ pub fn pad_view(ui: &mut Ui, f: &PadFrame, width: f32) {
             let fill = Rect::from_min_size(bar.min, vec2(bar.width() * v.min(1.0), bar.height()));
             painter.rect_filled(fill, r(9.0), SIGNAL);
         }
-        painter.text(bar.center(), Align2::CENTER_CENTER, label, bold(l.bar_text * s), INK);
+        painter.text(bar.center(), Align2::CENTER_CENTER, crate::i18n::text(label), bold(l.bar_text * s), INK);
     }
 }
 

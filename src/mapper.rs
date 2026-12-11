@@ -45,8 +45,8 @@ pub struct Mapper {
     /// Released before any tick saw the press; dropped right after the next tick.
     late_release: HashSet<String>,
     toggles: HashSet<String>,
-    /// Tap pulses: (button, from, until). Several taps of one button queue up with a gap.
-    taps: Vec<(Action, f64, f64)>,
+    /// Keep a complete combination together, including queued pulses from the wheel.
+    taps: Vec<(Binding, f64, f64)>,
     layer: usize,
     acc_x: f64,
     acc_y: f64,
@@ -63,7 +63,7 @@ pub struct Mapper {
 impl Mapper {
     pub fn new(profile: Profile) -> Self {
         Self {
-            profile,
+            profile: profile.normalize(),
             held: HashMap::new(),
             unseen: HashSet::new(),
             late_release: HashSet::new(),
@@ -83,6 +83,7 @@ impl Mapper {
     }
 
     pub fn set_profile(&mut self, profile: Profile) {
+        let profile = profile.normalize();
         if self.layer >= profile.layers.len() {
             self.layer = 0;
         }
@@ -154,9 +155,10 @@ impl Mapper {
 
     fn binding_id(b: &Binding) -> String {
         format!(
-            "{}|{:?}|{:?}|{}",
+            "{}|{:?}|{:?}|{:?}|{}",
             b.input,
             b.action,
+            b.extra_actions,
             b.mode,
             b.switch_layer.as_deref().unwrap_or("")
         )
@@ -181,15 +183,15 @@ impl Mapper {
         }
     }
 
-    /// Queue one tap of `a`: right away, or after the taps of `a` already queued.
-    fn tap(&mut self, a: Action, now: f64) {
+    /// Queue all actions on one interval, after any pulse sharing a controller button.
+    fn tap(&mut self, binding: &Binding, now: f64) {
         let from = self
             .taps
             .iter()
-            .filter(|(t, _, until)| *t == a && *until > now)
+            .filter(|(t, _, until)| *until > now && t.actions().any(|a| binding.actions().any(|b| a == b)))
             .map(|(_, _, until)| until + TAP_GAP_MS)
             .fold(now, f64::max);
-        self.taps.push((a, from, from + TAP_MS));
+        self.taps.push((binding.clone(), from, from + TAP_MS));
     }
 
     /// Run a press (key, button or wheel notch) through its bindings.
@@ -199,8 +201,8 @@ impl Mapper {
         for b in &bindings {
             match b.mode {
                 BindMode::Toggle => self.flip_toggle(b),
-                BindMode::Tap => self.tap(b.action, now),
-                _ if wheel => self.tap(b.action, now),
+                BindMode::Tap => self.tap(b, now),
+                _ if wheel => self.tap(b, now),
                 _ => {}
             }
             if let Some(l) = &b.switch_layer {
@@ -255,8 +257,8 @@ impl Mapper {
         };
         base.bindings
             .iter()
-            .filter(|b| b.action == aim)
-            .any(|b| self.is_held(&b.input) && self.resolve(&b.input).iter().any(|r| r.action == aim))
+            .filter(|b| b.actions().any(|a| a == aim))
+            .any(|b| self.is_held(&b.input) && self.resolve(&b.input).iter().any(|r| r.actions().any(|a| a == aim)))
     }
 
     pub fn mouse_move(&mut self, dx: f64, dy: f64) {
@@ -271,11 +273,11 @@ impl Mapper {
             for b in self.resolve(&input) {
                 match b.mode {
                     BindMode::Hold => {
-                        active.insert(b.action);
+                        active.extend(b.actions());
                     }
                     BindMode::Turbo => {
                         if ((now - since) / (TURBO_PERIOD_MS / 2.0)).floor() as i64 % 2 == 0 {
-                            active.insert(b.action);
+                            active.extend(b.actions());
                         }
                     }
                     _ => {}
@@ -285,14 +287,14 @@ impl Mapper {
         for l in &self.profile.layers {
             for b in &l.bindings {
                 if self.toggles.contains(&Self::binding_id(b)) {
-                    active.insert(b.action);
+                    active.extend(b.actions());
                 }
             }
         }
         self.taps.retain(|(_, _, until)| *until > now);
         for (a, from, _) in &self.taps {
             if *from <= now {
-                active.insert(*a);
+                active.extend(a.actions());
             }
         }
         active.remove(&Action::None);
@@ -506,6 +508,7 @@ mod tests {
         let bind = |i: &str, a: Action, mode: BindMode, sl: Option<&str>| Binding {
             input: i.into(),
             action: a,
+            extra_actions: vec![],
             mode,
             switch_layer: sl.map(|s| s.into()),
             label: String::new(),
@@ -660,6 +663,7 @@ mod tests {
         p.layers[1].bindings.push(Binding {
             input: "S".into(),
             action: Action::LeftTrigger,
+            extra_actions: vec![],
             mode: BindMode::Hold,
             switch_layer: None,
             label: "Brake".into(),

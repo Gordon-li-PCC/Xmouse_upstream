@@ -196,6 +196,9 @@ pub struct Binding {
     /// "Mouse0".."Mouse4", "WheelUp" or "WheelDown".
     pub input: String,
     pub action: Action,
+    /// Controller buttons pressed and released together with the primary action.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_actions: Vec<Action>,
     #[serde(default)]
     pub mode: BindMode,
     /// When pressed, switch to this layer as well.
@@ -207,6 +210,23 @@ pub struct Binding {
 }
 
 impl Binding {
+    pub fn actions(&self) -> impl Iterator<Item = Action> + '_ {
+        std::iter::once(self.action).chain(self.extra_actions.iter().copied())
+            .filter(|a| *a != Action::None)
+    }
+
+    /// Ignore invalid/duplicate extras while preserving legacy single-action bindings.
+    pub fn normalize_combo(&mut self) {
+        let mut seen = vec![self.action];
+        self.extra_actions.retain(|a| {
+            if self.action == Action::None || !Action::BUTTONS.contains(a) || seen.contains(a) {
+                return false;
+            }
+            seen.push(*a);
+            true
+        });
+    }
+
     /// Whether pressing the key does anything: presses a controller button or switches layer.
     /// A key bound to "Nothing" in a layer only stops the base layer's binding from applying.
     pub fn does_something(&self) -> bool {
@@ -222,7 +242,11 @@ impl Binding {
     /// Title for lists: the in-game name, or the controller button.
     pub fn title(&self) -> std::borrow::Cow<'_, str> {
         if self.label.is_empty() {
-            self.action.label().into()
+            if self.extra_actions.is_empty() {
+                self.action.label().into()
+            } else {
+                self.actions().map(|a| a.label()).collect::<Vec<_>>().join(" + ").into()
+            }
         } else if playstation_names() {
             playstation_label(&self.label)
         } else {
@@ -374,6 +398,7 @@ impl Profile {
         let names: Vec<String> = self.layers.iter().map(|l| l.name.clone()).collect();
         for l in &mut self.layers {
             for b in &mut l.bindings {
+                b.normalize_combo();
                 if let Some(s) = &b.switch_layer {
                     if !names.contains(s) {
                         b.switch_layer = None;
@@ -395,6 +420,7 @@ fn b(input: &str, action: Action) -> Binding {
     Binding {
         input: input.into(),
         action,
+        extra_actions: vec![],
         mode: BindMode::Hold,
         switch_layer: None,
         label: String::new(),
@@ -404,6 +430,7 @@ fn bm(input: &str, action: Action, mode: BindMode) -> Binding {
     Binding {
         input: input.into(),
         action,
+        extra_actions: vec![],
         mode,
         switch_layer: None,
         label: String::new(),
@@ -413,6 +440,7 @@ fn bl(input: &str, action: Action, mode: BindMode, layer: &str) -> Binding {
     Binding {
         input: input.into(),
         action,
+        extra_actions: vec![],
         mode,
         switch_layer: Some(layer.into()),
         label: String::new(),

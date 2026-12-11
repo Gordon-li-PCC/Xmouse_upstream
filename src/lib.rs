@@ -2,9 +2,11 @@
 
 pub mod audio;
 pub mod auth;
+mod home_status;
 pub mod chime;
 pub mod connlog;
 pub mod icenet;
+pub mod i18n;
 pub mod mapper;
 pub mod packet;
 pub mod plugin;

@@ -323,12 +323,12 @@ pub fn draw(
         let key_rect = p.text(
             top.left_top() + vec2(pad, pad * 0.7),
             Align2::LEFT_TOP,
-            d.label,
+            crate::i18n::text(d.label),
             mono((u * 0.24).max(9.0)),
             text_col,
         );
         if !lk.pad.is_empty() {
-            let pad_g = p.layout_no_wrap(lk.pad.clone(), bold((u * 0.18).max(8.0)), MUTED);
+            let pad_g = p.layout_no_wrap(crate::i18n::text(lk.pad.clone()), bold((u * 0.18).max(8.0)), MUTED);
             if key_rect.width() + pad_g.size().x + pad * 3.0 <= top.width() {
                 p.galley(
                     pos2(top.right() - pad - pad_g.size().x, top.top() + pad * 0.7),
@@ -346,7 +346,7 @@ pub fn draw(
             };
             let mut size = (u * 0.2).max(8.0);
             while size > 7.0
-                && p.layout_no_wrap(what.to_string(), bold(size), KEY).size().x
+                && p.layout_no_wrap(crate::i18n::text(what.to_string()), bold(size), KEY).size().x
                     > top.width() - pad * 2.0
             {
                 size -= 0.5;
@@ -354,7 +354,7 @@ pub fn draw(
             p.text(
                 top.left_bottom() + vec2(pad, -pad * 0.6),
                 Align2::LEFT_BOTTOM,
-                what,
+                crate::i18n::text(what),
                 bold(size),
                 KEY,
             );
@@ -369,7 +369,7 @@ pub fn draw(
                 .to_string();
             let mut size = (u * 0.19).max(8.5);
             while size > 7.5
-                && p.layout_no_wrap(longest.clone(), bold(size), text_col)
+                && p.layout_no_wrap(crate::i18n::text(longest.clone()), bold(size), text_col)
                     .size()
                     .x
                     > avail
@@ -377,7 +377,7 @@ pub fn draw(
                 size -= 0.5;
             }
             let mut job =
-                egui::text::LayoutJob::simple(lk.action.clone(), bold(size), text_col, avail);
+                egui::text::LayoutJob::simple(crate::i18n::text(lk.action.clone()), bold(size), text_col, avail);
             job.wrap.max_rows = if d.row == 0 { 1 } else { 2 };
             job.wrap.break_anywhere = false;
             job.wrap.overflow_character = Some('…');
@@ -402,14 +402,14 @@ pub fn draw(
     ui.painter().text(
         pos2(split_x - 10.0, lr.center().y),
         Align2::RIGHT_CENTER,
-        "← LEFT HAND",
+        crate::i18n::text("← LEFT HAND"),
         mono(11.5),
         LABEL,
     );
     ui.painter().text(
         pos2(split_x + 10.0, lr.center().y),
         Align2::LEFT_CENTER,
-        "RIGHT HAND →",
+        crate::i18n::text("RIGHT HAND →"),
         mono(11.5),
         LABEL,
     );
@@ -453,7 +453,7 @@ pub fn legend(ui: &mut Ui) {
                     .rect(r, CornerRadius::same(5), fill, stroke, StrokeKind::Inside);
             }
             ui.label(
-                egui::RichText::new(label)
+                egui::RichText::new(crate::i18n::text(label))
                     .font(crate::theme::body(14.5))
                     .color(INK),
             );

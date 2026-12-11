@@ -160,6 +160,9 @@ fn entering<R>(ui: &mut Ui, (t, dir): (f32, f32), add: impl FnOnce(&mut Ui) -> R
 #[derive(Default)]
 struct Bg {
     signed_in: bool,
+    /// Account name for the home status card; failure is distinct from loading.
+    gamertag: Option<Result<String, ()>>,
+    gamertag_loading: bool,
     auth_busy: bool,
     auth_error: Option<String>,
     device_code: Option<DeviceCode>,
@@ -463,6 +466,7 @@ impl XMouseApp {
         let signed_in = demo || rt.block_on(auth.is_signed_in());
         let profiles = storage.profiles();
         let mut settings = storage.settings();
+        crate::i18n::set_lang(settings.lang_en);
         // The graphics driver crashed while RTX Video was upscaling last time: switch it off
         // instead of crashing again on the next fullscreen.
         let mut startup_toasts = vec![];
@@ -528,6 +532,7 @@ impl XMouseApp {
             page: if demo { start_page } else { Page::Home },
             bg: Arc::new(Mutex::new(Bg {
                 signed_in,
+                gamertag: demo.then(|| Ok("DemoPlayer".into())),
                 ..Default::default()
             })),
             session: None,
@@ -579,6 +584,27 @@ impl XMouseApp {
 
     // ------------------------------------------------------------------ background work
 
+    /// Fetch the Xbox name once per sign-in, without delaying console discovery.
+    fn fetch_gamertag(&self) {
+        let (auth, bg, ctx) = (self.auth.clone(), self.bg.clone(), self.ctx.clone());
+        {
+            let mut b = bg.lock().unwrap();
+            if !b.signed_in || b.gamertag.is_some() || b.gamertag_loading || self.demo {
+                return;
+            }
+            b.gamertag_loading = true;
+        }
+        self.rt.spawn(async move {
+            let name = auth.gamertag().await.map_err(|_| ());
+            let mut b = bg.lock().unwrap();
+            if b.signed_in && b.gamertag_loading {
+                b.gamertag = Some(name);
+                b.gamertag_loading = false;
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn sign_in(&self) {
         let (auth, bg, ctx) = (self.auth.clone(), self.bg.clone(), self.ctx.clone());
         {
@@ -602,6 +628,8 @@ impl XMouseApp {
             match res {
                 Ok(()) => {
                     b.signed_in = true;
+                    b.gamertag = None;
+                    b.gamertag_loading = false;
                     b.consoles = None;
                     b.toasts.push(("Signed in".into(), false));
                 }
@@ -748,14 +776,14 @@ impl XMouseApp {
         let mut pair = false;
         let mut cancel = false;
         let p = self.pairing.as_mut().unwrap();
-        egui::Window::new("Pair a console")
+        egui::Window::new(crate::i18n::text("Pair a console"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.set_width(380.0);
                 ui.label(
-                    RichText::new(format!("Pair XMouse with {}", p.console.name))
+                    RichText::new(crate::i18n::text(format!("Pair XMouse with {}", p.console.name)))
                         .font(bold(17.0))
                         .color(INK),
                 );
@@ -771,7 +799,7 @@ impl XMouseApp {
                             ui,
                             egui::TextEdit::singleline(&mut p.pin)
                                 .char_limit(16)
-                                .hint_text("PIN")
+                                .hint_text(crate::i18n::text("PIN"))
                                 .desired_width(200.0),
                         )
                     })
@@ -860,7 +888,7 @@ impl XMouseApp {
     fn host_window(&mut self, ctx: &egui::Context) {
         let Some(h) = self.host_entry.as_mut() else { return };
         let (mut save, mut cancel) = (false, false);
-        egui::Window::new("Console IP address")
+        egui::Window::new(crate::i18n::text("Console IP address"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
@@ -876,7 +904,7 @@ impl XMouseApp {
                     ui,
                     egui::TextEdit::singleline(&mut h.text)
                         .char_limit(40)
-                        .hint_text("192.168.1.50")
+                        .hint_text(crate::i18n::text("192.168.1.50"))
                         .desired_width(200.0),
                 );
                 if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1533,7 +1561,7 @@ impl XMouseApp {
                 left - motion::SLOW
             });
             let shown = t_in * t_out;
-            let galley = painter.layout(msg.clone(), medium(14.5), INK, text_w);
+            let galley = painter.layout(crate::i18n::text(msg.clone()), medium(14.5), INK, text_w);
             let size = galley.size() + 2.0 * pad;
             let rect = egui::Rect::from_min_size(
                 egui::pos2(
@@ -1797,6 +1825,35 @@ impl XMouseApp {
         let mut go: Option<Page> = None;
         let mode = self.settings.last_mode;
 
+        // Reuse the account / console panel from XStreamPad 1.1.0 while keeping
+        // XMouse's existing Xbox and plugin sources and profile-save path.
+        let account = if let Some(plugin) = self.platform_plugin() {
+            crate::home_status::Account::plugin(
+                &plugin.platform,
+                self.settings.plugin_accounts.get(&plugin.id).map(String::as_str),
+                Self::is_playstation(&plugin),
+            )
+        } else {
+            self.fetch_gamertag();
+            let b = self.bg.lock().unwrap();
+            crate::home_status::Account::xbox(b.signed_in, b.gamertag.as_ref())
+        };
+        let needs_pairing = selected.as_ref().is_some_and(|c| {
+            self.bg.lock().unwrap().needs_pairing.contains(&c.server_id)
+        });
+        let link = if self.session.is_some() { "Streaming" } else if needs_pairing {
+            "Pairing required"
+        } else { "Not connected" };
+        let actions = crate::home_status::panel(
+            ui, &account, selected.as_ref(), link, &self.profiles, self.current,
+        ).inner;
+        if actions.settings {
+            go = Some(Page::More);
+        }
+        if let Some(i) = actions.profile {
+            pick_profile = Some(i);
+        }
+
         ui.add_space((ui.available_height() * 0.24).max(30.0));
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
@@ -1805,7 +1862,7 @@ impl XMouseApp {
                 (None, _) => {
                     // Measured, so spinner and text sit centred together whatever the name is.
                     let text = format!("Looking for your {platform_name}…");
-                    let galley = ui.painter().layout_no_wrap(text, body(18.0), MUTED);
+                    let galley = ui.painter().layout_no_wrap(crate::i18n::text(text), body(18.0), MUTED);
                     let w = 18.0 + space::S + galley.size().x;
                     let (rect, _) = ui.allocate_exact_size(
                         vec2(w, galley.size().y.max(18.0)),
@@ -1823,7 +1880,7 @@ impl XMouseApp {
                 }
                 (Some(Err(e)), _) => {
                     ui.label(
-                        RichText::new(format!("Could not reach the {platform_name} service"))
+                        RichText::new(crate::i18n::text(format!("Could not reach the {platform_name} service")))
                             .font(bold(18.0))
                             .color(INK),
                     );
@@ -1834,7 +1891,7 @@ impl XMouseApp {
                 }
                 (Some(Ok(_)), None) => {
                     ui.label(
-                        RichText::new("No consoles found")
+                        RichText::new(crate::i18n::text("No consoles found"))
                             .font(bold(18.0))
                             .color(INK),
                     );
@@ -1865,26 +1922,26 @@ impl XMouseApp {
                         ui,
                         "",
                         &format!("{} · {}", short_console(c), c.name),
-                        &format!("  ·  {state}"),
+                        &format!("  ·  {}", crate::i18n::text(state)),
                         19.0,
                     );
                     egui::Popup::menu(&resp).show(|ui| {
                         ui.set_min_width(260.0);
                         for c in &list {
                             let label =
-                                format!("{} · {}  ({})", short_console(c), c.name, c.power_label());
+                                format!("{} · {}  ({})", short_console(c), c.name, crate::i18n::text(c.power_label()));
                             if ui
-                                .selectable_label(Some(c) == selected.as_ref(), label)
+                                .selectable_label(Some(c) == selected.as_ref(), crate::i18n::text(label))
                                 .clicked()
                             {
                                 pick_console = Some(c.server_id.clone());
                             }
                         }
                         ui.separator();
-                        if c.power_state != "On" && ui.button("Wake this console").clicked() {
+                        if c.power_state != "On" && ui.button(crate::i18n::text("Wake this console")).clicked() {
                             wake = true;
                         }
-                        if ui.button("Look for consoles again").clicked() {
+                        if ui.button(crate::i18n::text("Look for consoles again")).clicked() {
                             refresh = true;
                         }
                     });
@@ -1904,12 +1961,12 @@ impl XMouseApp {
             egui::Popup::menu(&resp).show(|ui| {
                 ui.set_min_width(260.0);
                 for (i, q) in self.profiles.iter().enumerate() {
-                    if ui.selectable_label(i == self.current, &q.name).clicked() {
+                    if ui.selectable_label(i == self.current, crate::i18n::text(&q.name)).clicked() {
                         pick_profile = Some(i);
                     }
                 }
                 ui.separator();
-                if ui.button("Manage games…").clicked() {
+                if ui.button(crate::i18n::text("Manage games…")).clicked() {
                     go = Some(Page::Profiles);
                 }
             });
@@ -1923,13 +1980,13 @@ impl XMouseApp {
             egui::Popup::menu(&resp).show(|ui| {
                 ui.set_min_width(220.0);
                 if ui
-                    .selectable_label(mode == PlayMode::Tv, "On the TV (TV Play)")
+                    .selectable_label(mode == PlayMode::Tv, crate::i18n::text("On the TV (TV Play)"))
                     .clicked()
                 {
                     pick_mode = Some(PlayMode::Tv);
                 }
                 if ui
-                    .selectable_label(mode == PlayMode::Pc, "On this PC (PC Play)")
+                    .selectable_label(mode == PlayMode::Pc, crate::i18n::text("On this PC (PC Play)"))
                     .clicked()
                 {
                     pick_mode = Some(PlayMode::Pc);
@@ -1941,11 +1998,11 @@ impl XMouseApp {
                 go = Some(Page::More);
             }
             ui.label(
-                RichText::new(if mode == PlayMode::Tv {
+                RichText::new(crate::i18n::text(if mode == PlayMode::Tv {
                     "The picture is on the TV."
                 } else {
                     "The picture opens in its own window on this PC."
-                })
+                }))
                 .font(body(17.0))
                 .color(MUTED),
             );
@@ -1992,7 +2049,7 @@ impl XMouseApp {
         ui.add_space((ui.available_height() * 0.18).max(20.0));
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new("Which console do you play on?")
+                RichText::new(crate::i18n::text("Which console do you play on?"))
                     .font(display(34.0))
                     .color(INK),
             );
@@ -2055,10 +2112,10 @@ impl XMouseApp {
                         }
                         // Not installed: a grey button that can't be clicked, and the way to
                         // get it.
-                        button3d(ui, name, 260.0, IDLE, EDGE, false).on_hover_text(format!(
+                        button3d(ui, name, 260.0, IDLE, EDGE, false).on_hover_text(crate::i18n::text(format!(
                             "Install {PSNBRIDGE_NAME} to play on a PlayStation"
-                        ));
-                        ui.label(RichText::new(sub).font(bold(14.0)).color(SIGNAL_TEXT));
+                        )));
+                        ui.label(RichText::new(crate::i18n::text(sub)).font(bold(14.0)).color(SIGNAL_TEXT));
                         let label = if installing {
                             "Installing…".to_string()
                         } else {
@@ -2100,7 +2157,7 @@ impl XMouseApp {
         narrow(ui, 520.0, |ui| {
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new("Your PSN account")
+                    RichText::new(crate::i18n::text("Your PSN account"))
                         .font(display(34.0))
                         .color(INK),
                 );
@@ -2119,7 +2176,7 @@ impl XMouseApp {
             let edit = text_field(
                 ui,
                 egui::TextEdit::singleline(&mut draft)
-                    .hint_text("PSN account ID")
+                    .hint_text(crate::i18n::text("PSN account ID"))
                     .char_limit(64)
                     .font(medium(15.0))
                     .margin(vec2(10.0, 8.0))
@@ -2184,12 +2241,20 @@ impl XMouseApp {
         let platform_name = self.platform_name();
         let mut install = false;
         let mut open_plugins = false;
+        let mut language_changed = false;
         let bridge = self.plugin(crate::plugin::install::PSNBRIDGE_ID);
         let (installing, install_error) = {
             let b = self.bg.lock().unwrap();
             (b.installing, b.install_error.clone())
         };
         narrow(ui, 600.0, |ui| {
+            section(ui, "Language");
+            group(ui, |ui| {
+                control_row(ui, true, "Interface language",
+                    "Changes immediately and is remembered next time.", |ui| {
+                        language_changed = language_selector(ui, &mut self.settings.lang_en);
+                    });
+            });
             section(ui, "This game");
             group(ui, |ui| {
                 for (i, (pg, t, s)) in [
@@ -2324,6 +2389,11 @@ impl XMouseApp {
                 }
             });
         });
+        if language_changed {
+            crate::i18n::set_lang(self.settings.lang_en);
+            self.save_settings();
+            ui.ctx().request_repaint();
+        }
         if install {
             self.install_psnbridge();
         }
@@ -2368,7 +2438,7 @@ impl XMouseApp {
         ui.add_space((ui.available_height() * 0.18).max(20.0));
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new("Which console?")
+                RichText::new(crate::i18n::text("Which console?"))
                     .font(display(34.0))
                     .color(INK),
             );
@@ -2461,7 +2531,7 @@ impl XMouseApp {
                         {
                             continue;
                         }
-                        let sub = format!("{} · {}", input_label(&b.input), short_action(b.action));
+                        let sub = format!("{} · {}", input_label(&b.input), binding_chip_text(b));
                         let title = b.title().to_string();
                         control_row(ui, first, &title, &sub, |ui| {
                             let mut on = b.mode == BindMode::Toggle;
@@ -2619,7 +2689,7 @@ impl XMouseApp {
             }
             Some("import") => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Profile", &["json"])
+                    .add_filter(crate::i18n::text("Profile"), &["json"])
                     .pick_file()
                 {
                     self.flush_profile();
@@ -2639,7 +2709,7 @@ impl XMouseApp {
                 let p = self.profile().clone();
                 if let Some(path) = rfd::FileDialog::new()
                     .set_file_name(format!("{}.json", p.id))
-                    .add_filter("Profile", &["json"])
+                    .add_filter(crate::i18n::text("Profile"), &["json"])
                     .save_file()
                 {
                     match serde_json::to_string_pretty(&p)
@@ -2792,7 +2862,7 @@ impl XMouseApp {
                         let mut sub = if b.label.is_empty() {
                             mode_text(b.mode).to_string()
                         } else {
-                            format!("{} · {}", short_action(b.action), mode_text(b.mode))
+                            format!("{} · {}", binding_chip_text(b), mode_text(b.mode))
                         };
                         if let Some(l) = &b.switch_layer {
                             sub = format!("{sub} · then {l}");
@@ -2840,7 +2910,7 @@ impl XMouseApp {
                             changed |= text_field(
                                 ui,
                                 egui::TextEdit::singleline(&mut b.label)
-                                    .hint_text("e.g. Shoot")
+                                    .hint_text(crate::i18n::text("e.g. Shoot"))
                                     .desired_width(200.0)
                                     .font(medium(15.0)),
                             )
@@ -2872,26 +2942,42 @@ impl XMouseApp {
                                 }
                             },
                         );
+                        let combo_id = egui::Id::unique(("list-combo", &p.id, li, bi));
                         control_row(ui, false, "Controller", "", |ui| {
                             egui::ComboBox::from_id_salt(("act", li, bi))
                                 .width(200.0)
-                                .selected_text(b.action.label())
+                                .selected_text(if b.extra_actions.is_empty() {
+                                    crate::i18n::text(b.action.label())
+                                } else {
+                                    format!("{} · {}", crate::i18n::text("Combinations"), binding_chip_text(b))
+                                })
                                 .show_ui(ui, |ui| {
+                                    if ui.selectable_label(!b.extra_actions.is_empty(), crate::i18n::text("Combinations")).clicked() {
+                                        ui.data_mut(|d| d.insert_temp(combo_id, b.actions()
+                                            .filter(|a| Action::BUTTONS.contains(a)).collect::<Vec<_>>()));
+                                    }
                                     for a in Action::ALL {
-                                        changed |= ui
-                                            .selectable_value(&mut b.action, a, a.label())
-                                            .changed();
+                                        if ui.selectable_label(b.action == a && b.extra_actions.is_empty(), crate::i18n::text(a.label())).clicked() {
+                                            b.action = a;
+                                            b.extra_actions.clear();
+                                            changed = true;
+                                        }
                                     }
                                 });
                         });
+                        if let Some(actions) = combination_picker(ui, combo_id) {
+                            set_binding_combination(b, actions);
+                            changed = true;
+                        }
+                        changed |= combo_binding_editor(ui, b);
                         control_row(ui, false, "Mode", mode_hint(b.mode), |ui| {
                             egui::ComboBox::from_id_salt(("mode", li, bi))
                                 .width(200.0)
-                                .selected_text(b.mode.label())
+                                .selected_text(crate::i18n::text(b.mode.label()))
                                 .show_ui(ui, |ui| {
                                     for m in BindMode::ALL {
                                         changed |= ui
-                                            .selectable_value(&mut b.mode, m, m.label())
+                                            .selectable_value(&mut b.mode, m, crate::i18n::text(m.label()))
                                             .changed();
                                     }
                                 });
@@ -2900,17 +2986,17 @@ impl XMouseApp {
                             let current = b.switch_layer.clone().unwrap_or_else(|| "Stay".into());
                             egui::ComboBox::from_id_salt(("layer", li, bi))
                                 .width(200.0)
-                                .selected_text(current)
+                                .selected_text(crate::i18n::text(current))
                                 .show_ui(ui, |ui| {
                                     changed |= ui
-                                        .selectable_value(&mut b.switch_layer, None, "Stay")
+                                        .selectable_value(&mut b.switch_layer, None, crate::i18n::text("Stay"))
                                         .changed();
                                     for n in &names {
                                         changed |= ui
                                             .selectable_value(
                                                 &mut b.switch_layer,
                                                 Some(n.clone()),
-                                                n,
+                                                crate::i18n::text(n),
                                             )
                                             .changed();
                                     }
@@ -2950,7 +3036,7 @@ impl XMouseApp {
                         text_field(
                             ui,
                             egui::TextEdit::singleline(new_layer)
-                                .hint_text("Name")
+                                .hint_text(crate::i18n::text("Name"))
                                 .desired_width(120.0)
                                 .font(medium(15.0)),
                         );
@@ -2999,6 +3085,7 @@ impl XMouseApp {
             p.layers[li].bindings.push(Binding {
                 input: String::new(),
                 action: Action::A,
+                extra_actions: vec![],
                 mode: BindMode::Hold,
                 switch_layer: None,
                 label: String::new(),
@@ -3110,7 +3197,7 @@ impl XMouseApp {
                             } else {
                                 b.title().to_string()
                             },
-                            pad: chip_text(b.action),
+                            pad: binding_chip_text(&b),
                         },
                         _ => crate::keyboard::KeyLook {
                             bound: false,
@@ -3126,7 +3213,7 @@ impl XMouseApp {
                     // Mouse
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        ui.label(RichText::new("MOUSE").font(mono(12.5)).color(LABEL));
+                        ui.label(RichText::new(crate::i18n::text("MOUSE")).font(mono(12.5)).color(LABEL));
                         let moves = if !p.mouse.enabled {
                             "Nothing"
                         } else if p.mouse.stick == Stick::Right {
@@ -3135,7 +3222,7 @@ impl XMouseApp {
                             "Move the character"
                         };
                         keycap_sized(ui, "Move the mouse", mono(13.0), 26.0, false, false);
-                        ui.label(RichText::new(moves).font(bold(15.0)).color(INK));
+                        ui.label(RichText::new(crate::i18n::text(moves)).font(bold(15.0)).color(INK));
                         ui.add_space(8.0);
                         for code in [
                             "Mouse0",
@@ -3157,14 +3244,14 @@ impl XMouseApp {
                             );
                             match &found {
                                 Some((b, _)) if b.does_something() => {
-                                    ui.label(RichText::new(b.title()).font(bold(15.0)).color(INK))
+                                    ui.label(RichText::new(crate::i18n::text(b.title())).font(bold(15.0)).color(INK))
                                 }
                                 // Set to "Nothing" in this layer (e.g. "Unused in vehicles").
                                 Some((b, _)) => {
-                                    ui.label(RichText::new(b.title()).font(body(15.0)).color(MUTED))
+                                    ui.label(RichText::new(crate::i18n::text(b.title())).font(body(15.0)).color(MUTED))
                                 }
                                 None => {
-                                    ui.label(RichText::new("free").font(body(15.0)).color(MUTED))
+                                    ui.label(RichText::new(crate::i18n::text("free")).font(body(15.0)).color(MUTED))
                                 }
                             };
                             if r.clicked() {
@@ -3193,16 +3280,16 @@ impl XMouseApp {
                         .count();
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(format!(
+                        RichText::new(crate::i18n::text(format!(
                             "Left hand: {left} keys · Right hand: {right} keys · Mouse: {mouse}"
-                        ))
+                        )))
                         .font(bold(15.5))
                         .color(INK),
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Always available:")
+                            RichText::new(crate::i18n::text("Always available:"))
                                 .font(bold(14.5))
                                 .color(INK),
                         );
@@ -3238,7 +3325,8 @@ impl XMouseApp {
                 PanelCmd::Close => self.editor.key_sel = None,
                 PanelCmd::Assign(a) => match existing {
                     Some(i) => {
-                        if layer.bindings[i].action != a {
+                        if layer.bindings[i].action != a || !layer.bindings[i].extra_actions.is_empty() {
+                            layer.bindings[i].extra_actions.clear();
                             layer.bindings[i].action = a;
                             layer.bindings[i].label.clear();
                         }
@@ -3246,11 +3334,28 @@ impl XMouseApp {
                     None => layer.bindings.push(Binding {
                         input: code.clone(),
                         action: a,
+                        extra_actions: vec![],
                         mode: BindMode::Hold,
                         switch_layer: None,
                         label: String::new(),
                     }),
                 },
+                PanelCmd::Combination(actions) => {
+                    let i = if let Some(i) = existing { i } else {
+                        layer.bindings.push(Binding {
+                            input: code.clone(), action: Action::None, extra_actions: vec![],
+                            mode: BindMode::Hold, switch_layer: None, label: String::new(),
+                        });
+                        layer.bindings.len() - 1
+                    };
+                    set_binding_combination(&mut layer.bindings[i], actions);
+                }
+                PanelCmd::Combo(actions) => {
+                    if let Some(i) = existing {
+                        layer.bindings[i].extra_actions = actions;
+                        layer.bindings[i].normalize_combo();
+                    }
+                }
                 // Freeing it there would bring that base binding back, so keep the key
                 // bound to "nothing" in this layer instead.
                 PanelCmd::Free if base_binds_it => {
@@ -3258,6 +3363,7 @@ impl XMouseApp {
                     layer.bindings.push(Binding {
                         input: code.clone(),
                         action: Action::None,
+                        extra_actions: vec![],
                         mode: BindMode::Hold,
                         switch_layer: None,
                         label: format!("Unused in {}", layer.name.to_lowercase()),
@@ -3393,7 +3499,7 @@ impl XMouseApp {
                     },
                     |ui| {
                         ui.label(
-                            RichText::new(if more { "Hide" } else { "Show" })
+                            RichText::new(crate::i18n::text(if more { "Hide" } else { "Show" }))
                                 .font(bold(14.0))
                                 .color(INK),
                         );
@@ -3422,11 +3528,11 @@ impl XMouseApp {
                         |ui| {
                             egui::ComboBox::from_id_salt("aim")
                                 .width(190.0)
-                                .selected_text(m.aim_button.label())
+                                .selected_text(crate::i18n::text(m.aim_button.label()))
                                 .show_ui(ui, |ui| {
                                     for a in Action::BUTTONS {
                                         changed |= ui
-                                            .selectable_value(&mut m.aim_button, a, a.label())
+                                            .selectable_value(&mut m.aim_button, a, crate::i18n::text(a.label()))
                                             .changed();
                                     }
                                 });
@@ -3588,7 +3694,7 @@ impl XMouseApp {
                             } else {
                                 "Your keys and mouse light up the controller.".to_string()
                             };
-                            ui.label(RichText::new(line).font(mono(12.5)).color(LABEL));
+                            ui.label(RichText::new(crate::i18n::text(line)).font(mono(12.5)).color(LABEL));
                         });
                     })
                     .response
@@ -3723,11 +3829,11 @@ impl XMouseApp {
                             let label = if *input_hz >= 120 { "120 Hz" } else { "60 Hz" };
                             egui::ComboBox::from_id_salt("hz")
                                 .width(150.0)
-                                .selected_text(label)
+                                .selected_text(crate::i18n::text(label))
                                 .show_ui(ui, |ui| {
-                                    changed |= ui.selectable_value(input_hz, 60, "60 Hz").changed();
+                                    changed |= ui.selectable_value(input_hz, 60, crate::i18n::text("60 Hz")).changed();
                                     changed |=
-                                        ui.selectable_value(input_hz, 120, "120 Hz").changed();
+                                        ui.selectable_value(input_hz, 120, crate::i18n::text("120 Hz")).changed();
                                 });
                         },
                     );
@@ -3761,7 +3867,7 @@ impl XMouseApp {
                         changed |= text_field(
                             ui,
                             egui::TextEdit::singleline(xbox_console_ip)
-                                .hint_text("found by name")
+                                .hint_text(crate::i18n::text("found by name"))
                                 .char_limit(45)
                                 .desired_width(150.0),
                         )
@@ -3793,13 +3899,13 @@ impl XMouseApp {
                         control_row(ui, false, "Clean-up strength", "", |ui| {
                             egui::ComboBox::from_id_salt("pcclean")
                                 .width(150.0)
-                                .selected_text(if *pc_cleanup_strong { "Strong" } else { "Light" })
+                                .selected_text(crate::i18n::text(if *pc_cleanup_strong { "Strong" } else { "Light" }))
                                 .show_ui(ui, |ui| {
                                     changed |= ui
-                                        .selectable_value(pc_cleanup_strong, false, "Light")
+                                        .selectable_value(pc_cleanup_strong, false, crate::i18n::text("Light"))
                                         .changed();
                                     changed |= ui
-                                        .selectable_value(pc_cleanup_strong, true, "Strong")
+                                        .selectable_value(pc_cleanup_strong, true, crate::i18n::text("Strong"))
                                         .changed();
                                 });
                         });
@@ -3892,7 +3998,7 @@ impl XMouseApp {
                                 State::Failed(why) if !have => {
                                     format!("{about} The download didn't work: {why}.")
                                 }
-                                _ if !have => format!("{about} {needs}"),
+                                _ if !have => format!("{} {}", crate::i18n::text(about), crate::i18n::text(needs)),
                                 _ => about.to_string(),
                             };
                             control_row(ui, false, name, &sub, |ui| {
@@ -3969,10 +4075,10 @@ impl XMouseApp {
                                 .unwrap_or_else(|| format!("{pc_bitrate} kbps"));
                             egui::ComboBox::from_id_salt("pcbr")
                                 .width(150.0)
-                                .selected_text(label)
+                                .selected_text(crate::i18n::text(label))
                                 .show_ui(ui, |ui| {
                                     for (v, l) in opts {
-                                        changed |= ui.selectable_value(pc_bitrate, v, l).changed();
+                                        changed |= ui.selectable_value(pc_bitrate, v, crate::i18n::text(l)).changed();
                                     }
                                 });
                         },
@@ -3985,17 +4091,17 @@ impl XMouseApp {
                         |ui| {
                             egui::ComboBox::from_id_salt("pcq")
                                 .width(150.0)
-                                .selected_text(if *pc_high_quality {
+                                .selected_text(crate::i18n::text(if *pc_high_quality {
                                     "High"
                                 } else {
                                     "Compatible"
-                                })
+                                }))
                                 .show_ui(ui, |ui| {
                                     changed |= ui
-                                        .selectable_value(pc_high_quality, true, "High")
+                                        .selectable_value(pc_high_quality, true, crate::i18n::text("High"))
                                         .changed();
                                     changed |= ui
-                                        .selectable_value(pc_high_quality, false, "Compatible")
+                                        .selectable_value(pc_high_quality, false, crate::i18n::text("Compatible"))
                                         .changed();
                                 });
                         },
@@ -4008,11 +4114,11 @@ impl XMouseApp {
                         |ui| {
                             egui::ComboBox::from_id_salt("pcvsr")
                                 .width(150.0)
-                                .selected_text(if *pc_rtx_vsr { "On" } else { "Off" })
+                                .selected_text(crate::i18n::text(if *pc_rtx_vsr { "On" } else { "Off" }))
                                 .show_ui(ui, |ui| {
-                                    changed |= ui.selectable_value(pc_rtx_vsr, true, "On").changed();
+                                    changed |= ui.selectable_value(pc_rtx_vsr, true, crate::i18n::text("On")).changed();
                                     changed |=
-                                        ui.selectable_value(pc_rtx_vsr, false, "Off").changed();
+                                        ui.selectable_value(pc_rtx_vsr, false, crate::i18n::text("Off")).changed();
                                 });
                         },
                     );
@@ -4024,12 +4130,12 @@ impl XMouseApp {
                         |ui| {
                             egui::ComboBox::from_id_salt("pcgpudec")
                                 .width(150.0)
-                                .selected_text(if *pc_gpu_decode { "On" } else { "Off" })
+                                .selected_text(crate::i18n::text(if *pc_gpu_decode { "On" } else { "Off" }))
                                 .show_ui(ui, |ui| {
                                     changed |=
-                                        ui.selectable_value(pc_gpu_decode, true, "On").changed();
+                                        ui.selectable_value(pc_gpu_decode, true, crate::i18n::text("On")).changed();
                                     changed |=
-                                        ui.selectable_value(pc_gpu_decode, false, "Off").changed();
+                                        ui.selectable_value(pc_gpu_decode, false, crate::i18n::text("Off")).changed();
                                 });
                         },
                     );
@@ -4041,17 +4147,17 @@ impl XMouseApp {
                         |ui| {
                             egui::ComboBox::from_id_salt("pcs")
                                 .width(150.0)
-                                .selected_text(if *pc_smooth_scaling {
+                                .selected_text(crate::i18n::text(if *pc_smooth_scaling {
                                     "Smooth"
                                 } else {
                                     "Sharp pixels"
-                                })
+                                }))
                                 .show_ui(ui, |ui| {
                                     changed |= ui
-                                        .selectable_value(pc_smooth_scaling, true, "Smooth")
+                                        .selectable_value(pc_smooth_scaling, true, crate::i18n::text("Smooth"))
                                         .changed();
                                     changed |= ui
-                                        .selectable_value(pc_smooth_scaling, false, "Sharp pixels")
+                                        .selectable_value(pc_smooth_scaling, false, crate::i18n::text("Sharp pixels"))
                                         .changed();
                                 });
                         },
@@ -4710,25 +4816,25 @@ impl XMouseApp {
                     ui.spacing_mut().item_spacing.y = 12.0;
                     if s.captured {
                         ui.label(
-                            RichText::new(format!("You control the {console_word}"))
+                            RichText::new(crate::i18n::text(format!("You control the {console_word}")))
                                 .font(display(38.0))
                                 .color(INK),
                         );
                         ui.label(
-                            RichText::new(if s.mode == PlayMode::Tv {
+                            RichText::new(crate::i18n::text(if s.mode == PlayMode::Tv {
                                 "The picture is on the TV. F8 pauses.".to_string()
                             } else {
                                 format!(
                                     "The picture is in the XMouse – {window_word} window. F8 pauses."
                                 )
-                            })
+                            }))
                             .font(body(18.0))
                             .color(MUTED),
                         );
                         ui.add_space(4.0);
                         keycap_sized(ui, "F8  Pause", bold(17.0), 46.0, true, false);
                         ui.label(
-                            RichText::new(format!("{pname} · {layer}"))
+                            RichText::new(crate::i18n::text(format!("{pname} · {layer}")))
                                 .font(mono(13.0))
                                 .color(LABEL),
                         );
@@ -4738,19 +4844,19 @@ impl XMouseApp {
                         }
                     } else {
                         ui.label(
-                            RichText::new(if s.paused { "Paused" } else { "Ready" })
+                            RichText::new(crate::i18n::text(if s.paused { "Paused" } else { "Ready" }))
                                 .font(display(38.0))
                                 .color(INK),
                         );
                         ui.label(
-                            RichText::new(if s.mode == PlayMode::Tv {
+                            RichText::new(crate::i18n::text(if s.mode == PlayMode::Tv {
                                 "Press Play, then look at your TV. F8 pauses at any time."
                                     .to_string()
                             } else {
                                 format!(
                                     "Press Play. The picture is in the XMouse – {window_word} window."
                                 )
-                            })
+                            }))
                             .font(body(18.0))
                             .color(MUTED),
                         );
@@ -4763,7 +4869,7 @@ impl XMouseApp {
                             end = true;
                         }
                         ui.label(
-                            RichText::new(format!("{pname} · {layer}"))
+                            RichText::new(crate::i18n::text(format!("{pname} · {layer}")))
                                 .font(mono(13.0))
                                 .color(LABEL),
                         );
@@ -4910,11 +5016,11 @@ fn player_window(
     let mut out = PlayerResult::default();
     let builder = egui::ViewportBuilder::default()
         // Plugin consoles (other platforms) show their own name instead of "Xbox".
-        .with_title(if plugin_console_ref(&s.console.server_id).is_some() {
+        .with_title(crate::i18n::text(if plugin_console_ref(&s.console.server_id).is_some() {
             format!("XMouse – {}", s.console.name)
         } else {
             "XMouse – Xbox".to_string()
-        })
+        }))
         .with_inner_size([1280.0, 720.0])
         .with_min_inner_size([480.0, 270.0]);
     ctx.show_viewport_immediate(player_id(), builder, |ui, _class| {
@@ -4986,7 +5092,7 @@ fn player_window(
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        if connected {
+                        crate::i18n::text(if connected {
                             "Waiting for the picture…".to_string()
                         } else if plugin_console_ref(&s.console.server_id).is_some() {
                             // What the plugin says it is doing (looking for the console,
@@ -4995,7 +5101,7 @@ fn player_window(
                             if detail.is_empty() { "Connecting to your console…".to_string() } else { detail }
                         } else {
                             "Connecting to your Xbox…".to_string()
-                        },
+                        }),
                         body(18.0),
                         Color32::from_gray(170),
                     );
@@ -5114,13 +5220,13 @@ fn session_overlays(
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new(format!("{pname} · {layer}"))
+                            RichText::new(crate::i18n::text(format!("{pname} · {layer}")))
                                 .font(bold(13.0))
                                 .color(INK),
                         );
                         pad_view(ui, &frame, 200.0);
                         ui.label(
-                            RichText::new("F8 release · F6 deadzone · F7 hide")
+                            RichText::new(crate::i18n::text("F8 release · F6 deadzone · F7 hide"))
                                 .font(mono(11.0))
                                 .color(LABEL),
                         );
@@ -5139,7 +5245,7 @@ fn session_overlays(
                     .inner_margin(Margin::same(20))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new("Click to capture mouse and keyboard")
+                            RichText::new(crate::i18n::text("Click to capture mouse and keyboard"))
                                 .font(bold(17.0))
                                 .color(INK),
                         );
@@ -5170,7 +5276,7 @@ fn controls_legend(
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(layer)
+                        RichText::new(crate::i18n::text(layer))
                             .font(bold(12.0))
                             .color(Color32::from_white_alpha(150)),
                     );
@@ -5181,12 +5287,12 @@ fn controls_legend(
                         .show(ui, |ui| {
                             for (key, what) in rows {
                                 ui.label(
-                                    RichText::new(key)
+                                    RichText::new(crate::i18n::text(key))
                                         .font(mono(11.0))
                                         .color(Color32::from_white_alpha(140)),
                                 );
                                 ui.label(
-                                    RichText::new(what)
+                                    RichText::new(crate::i18n::text(what))
                                         .font(body(11.5))
                                         .color(Color32::from_white_alpha(110)),
                                 );
@@ -5195,7 +5301,7 @@ fn controls_legend(
                         });
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new("F7 hides")
+                        RichText::new(crate::i18n::text("F7 hides"))
                             .font(mono(10.0))
                             .color(Color32::from_white_alpha(70)),
                     );
@@ -5229,16 +5335,16 @@ fn game_tip(ctx: &egui::Context, s: &mut Session, connected: bool, picture: egui
         m.profile()
             .layers
             .first()
-            .and_then(|l| l.bindings.iter().find(|b| b.action == action && !b.input.is_empty()))
+            .and_then(|l| l.bindings.iter().find(|b| b.actions().any(|a| a == action) && !b.input.is_empty()))
             .map(|b| input_label(&b.input))
     };
     // "Xbox button" / "A", or "PS button" / "Cross" on a PlayStation.
     let (home_name, a_name) = (Action::Nexus.label(), Action::A.label());
     let xbox = key_for(Action::Nexus)
-        .map(|k| format!("{k} ({home_name})"))
+        .map(|k| format!("{k} ({})", crate::i18n::text(home_name)))
         .unwrap_or_else(|| format!("the {home_name}"));
     let a = key_for(Action::A)
-        .map(|k| format!("{k} ({a_name})"))
+        .map(|k| format!("{k} ({})", crate::i18n::text(a_name)))
         .unwrap_or_else(|| a_name.into());
     let white = |alpha: f32| Color32::from_white_alpha((alpha * fade * 255.0) as u8);
     egui::Area::new(egui::Id::unique("game-tip"))
@@ -5255,14 +5361,14 @@ fn game_tip(ctx: &egui::Context, s: &mut Session, connected: bool, picture: egui
                 .inner_margin(Margin::symmetric(18, 12))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("Game ignoring your keys?")
+                        RichText::new(crate::i18n::text("Game ignoring your keys?"))
                             .font(bold(16.0))
                             .color(white(0.95)),
                     );
                     ui.label(
-                        RichText::new(format!(
+                        RichText::new(crate::i18n::text(format!(
                             "Press {xbox}, pick the game's tile and press {a} to play it with XMouse."
-                        ))
+                        )))
                         .font(body(14.5))
                         .color(white(0.8)),
                     );
@@ -5284,9 +5390,9 @@ fn finder_overlay(ctx: &egui::Context, s: &Session) {
                     .inner_margin(Margin::same(16))
                     .show(ui, |ui| {
                         ui.set_width(300.0);
-                        ui.label(RichText::new("Deadzone finder").font(bold(16.0)).color(INK));
+                        ui.label(RichText::new(crate::i18n::text("Deadzone finder")).font(bold(16.0)).color(INK));
                         ui.label(
-                            RichText::new(format!("Right stick: {v:.2}"))
+                            RichText::new(crate::i18n::text(format!("Right stick: {v:.2}")))
                                 .font(mono(14.0))
                                 .color(INK),
                         );
@@ -5399,8 +5505,8 @@ fn setup_group(ui: &mut Ui) {
 
 fn confirm(question: &str) -> bool {
     rfd::MessageDialog::new()
-        .set_title("XMouse")
-        .set_description(question)
+        .set_title(crate::i18n::text("XMouse"))
+        .set_description(crate::i18n::text(question))
         .set_buttons(rfd::MessageButtons::YesNo)
         .show()
         == rfd::MessageDialogResult::Yes
@@ -5517,6 +5623,8 @@ fn open_folder(path: &std::path::Path) {
 enum PanelCmd {
     Close,
     Assign(Action),
+    Combination(Vec<Action>),
+    Combo(Vec<Action>),
     Free,
     Mode(BindMode),
     Name(String),
@@ -5550,6 +5658,86 @@ fn chip_text(a: Action) -> String {
     }
 }
 
+fn binding_chip_text(binding: &Binding) -> String {
+    binding.actions().map(chip_text).collect::<Vec<_>>().join(" + ")
+}
+
+fn set_binding_combination(binding: &mut Binding, actions: Vec<Action>) {
+    if actions.len() < 2 { return; }
+    binding.action = actions[0];
+    binding.extra_actions = actions[1..].to_vec();
+    binding.normalize_combo();
+}
+
+/// Keep edits in a draft until Apply; cancel never changes the saved binding.
+fn combination_picker(ui: &mut Ui, id: egui::Id) -> Option<Vec<Action>> {
+    let mut draft = ui.data_mut(|d| d.get_temp::<Vec<Action>>(id))?;
+    draft.retain(|a| Action::BUTTONS.contains(a));
+    let mut apply = false;
+    let mut cancel = false;
+    let response = egui::Modal::new(id.with("modal")).show(ui.ctx(), |ui| {
+        ui.set_width(360.0_f32.min(ui.ctx().content_rect().width() - 48.0));
+        ui.label(RichText::new(crate::i18n::text("Combinations")).font(display(22.0)));
+        hint(ui, "Select at least two controller buttons; they press and release together.");
+        ui.add_space(8.0);
+        egui::Grid::new(id.with("buttons")).num_columns(2).spacing(vec2(20.0, 8.0)).show(ui, |ui| {
+            for (i, action) in Action::BUTTONS.into_iter().enumerate() {
+                let mut selected = draft.contains(&action);
+                if ui.checkbox(&mut selected, crate::i18n::text(action.label())).changed() {
+                    if selected { draft.push(action); } else { draft.retain(|a| *a != action); }
+                }
+                if i % 2 == 1 { ui.end_row(); }
+            }
+            ui.end_row();
+        });
+        ui.add_space(8.0);
+        ui.label(draft.iter().map(|a| chip_text(*a)).collect::<Vec<_>>().join(" + "));
+        ui.horizontal(|ui| {
+            apply = ui.add_enabled(draft.len() >= 2, egui::Button::new(crate::i18n::text("Apply combination"))).clicked();
+            cancel = ui.button(crate::i18n::text("Cancel")).clicked();
+        });
+    });
+    if apply || cancel || response.should_close() {
+        ui.data_mut(|d| d.remove::<Vec<Action>>(id));
+        apply.then_some(draft)
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, draft));
+        None
+    }
+}
+
+/// The primary action stays in the normal selector; extras share its activation mode.
+fn combo_binding_editor(ui: &mut Ui, binding: &mut Binding) -> bool {
+    let mut changed = false;
+    control_row(ui, false, "Combined buttons",
+        "Press and release together with the primary button; select multiple.", |ui| {
+        ui.add_enabled_ui(binding.action != Action::None, |ui| {
+            egui::ComboBox::from_id_salt("combo-actions")
+                .width(210.0)
+                .selected_text(if binding.extra_actions.is_empty() {
+                    crate::i18n::text("Add combined buttons").to_string()
+                } else { binding_chip_text(binding) })
+                .show_ui(ui, |ui| {
+                    if !binding.extra_actions.is_empty()
+                        && ui.button(crate::i18n::text("Clear combined buttons")).clicked() {
+                        binding.extra_actions.clear();
+                        changed = true;
+                    }
+                    for action in Action::BUTTONS {
+                        if action == binding.action { continue; }
+                        let mut selected = binding.extra_actions.contains(&action);
+                        if ui.checkbox(&mut selected, crate::i18n::text(action.label())).changed() {
+                            changed = true;
+                            if selected { binding.extra_actions.push(action); }
+                            else { binding.extra_actions.retain(|a| *a != action); }
+                        }
+                    }
+                });
+        });
+    });
+    changed
+}
+
 /// Right-hand panel of the drawn keyboard: "W: What should it do?"
 fn key_panel(
     ui: &mut Ui,
@@ -5562,7 +5750,7 @@ fn key_panel(
     let Some(code) = code else {
         group(ui, |ui| {
             egui::Frame::new().inner_margin(Margin::same(18)).show(ui, |ui| {
-                ui.label(RichText::new("Click a key").font(display(22.0)).color(INK));
+                ui.label(RichText::new(crate::i18n::text("Click a key")).font(display(22.0)).color(INK));
                 ui.add_space(4.0);
                 hint(ui, "Pick any key or mouse button on the left and choose what it does on the controller.");
                 ui.add_space(6.0);
@@ -5583,6 +5771,7 @@ fn key_panel(
         None
     };
     let label = input_label(code);
+    let combo_id = egui::Id::unique(("key-combo", &p.id, li, code));
 
     group(ui, |ui| {
         egui::Frame::new()
@@ -5595,7 +5784,7 @@ fn key_panel(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("{label}: What should it do?"))
+                        RichText::new(crate::i18n::text(format!("{label}: What should it do?")))
                             .font(display(20.0))
                             .color(INK),
                     );
@@ -5606,16 +5795,16 @@ fn key_panel(
                     });
                 });
                 let now = match (&binding, &inherited) {
-                    (Some(b), _) => format!("Now: {} · {}", b.title(), short_action(b.action)),
+                    (Some(b), _) => format!("Now: {} · {}", b.title(), binding_chip_text(b)),
                     (None, Some(b)) => format!("Now: {} (from “{}”)", b.title(), p.layers[0].name),
                     _ => "Now: free".to_string(),
                 };
-                ui.label(RichText::new(now).font(body(15.0)).color(MUTED));
+                ui.label(RichText::new(crate::i18n::text(now)).font(body(15.0)).color(MUTED));
                 ui.add_space(8.0);
                 text_field(
                     ui,
                     egui::TextEdit::singleline(search)
-                        .hint_text("Search actions")
+                        .hint_text(crate::i18n::text("Search actions"))
                         .desired_width(f32::INFINITY)
                         .font(medium(15.0))
                         .margin(vec2(10.0, 8.0)),
@@ -5630,9 +5819,18 @@ fn key_panel(
                 bottom: 4,
             })
             .show(ui, |ui| {
-                ui.label(RichText::new("CONTROLLER").font(mono(12.0)).color(LABEL));
+                ui.label(RichText::new(crate::i18n::text("CONTROLLER")).font(mono(12.0)).color(LABEL));
             });
         let q = search.to_lowercase();
+        if row(ui, true, "Combinations", "", RowOptions {
+            clickable: true,
+            selected: binding.as_ref().or(inherited.as_ref()).is_some_and(|b| !b.extra_actions.is_empty()),
+            ..Default::default()
+        }, |ui| { pad_chip(ui, "+"); }).clicked() {
+            let actions = binding.as_ref().or(inherited.as_ref()).map(|b|
+                b.actions().filter(|a| Action::BUTTONS.contains(a)).collect::<Vec<_>>()).unwrap_or_default();
+            ui.data_mut(|d| d.insert_temp(combo_id, actions));
+        }
         egui::ScrollArea::vertical()
             .id_salt("actions")
             .max_height(300.0)
@@ -5646,10 +5844,12 @@ fn key_panel(
                     if !q.is_empty()
                         && !name.to_lowercase().contains(&q)
                         && !chip_text(a).to_lowercase().contains(&q)
+                        && !crate::i18n::text(name).to_lowercase().contains(&q)
+                        && !crate::i18n::text(chip_text(a)).to_lowercase().contains(&q)
                     {
                         continue;
                     }
-                    let selected = binding.as_ref().map(|b| b.action == a).unwrap_or(false);
+                    let selected = binding.as_ref().map(|b| b.action == a && b.extra_actions.is_empty()).unwrap_or(false);
                     let r = row(
                         ui,
                         first,
@@ -5679,7 +5879,7 @@ fn key_panel(
                 if text_field(
                     ui,
                     egui::TextEdit::singleline(&mut name)
-                        .hint_text("e.g. Reload")
+                        .hint_text(crate::i18n::text("e.g. Reload"))
                         .desired_width(170.0)
                         .font(medium(15.0)),
                 )
@@ -5688,6 +5888,10 @@ fn key_panel(
                     cmd = Some(PanelCmd::Name(name.clone()));
                 }
             });
+            let mut combo = b.clone();
+            if combo_binding_editor(ui, &mut combo) {
+                cmd = Some(PanelCmd::Combo(combo.extra_actions));
+            }
             let modes = [
                 BindMode::Hold,
                 BindMode::Toggle,
@@ -5716,10 +5920,10 @@ fn key_panel(
                     let current = b.switch_layer.clone().unwrap_or_else(|| "Stay".into());
                     egui::ComboBox::from_id_salt("kp-switch")
                         .width(150.0)
-                        .selected_text(current)
+                        .selected_text(crate::i18n::text(current))
                         .show_ui(ui, |ui| {
                             if ui
-                                .selectable_label(b.switch_layer.is_none(), "Stay")
+                                .selectable_label(b.switch_layer.is_none(), crate::i18n::text("Stay"))
                                 .clicked()
                             {
                                 cmd = Some(PanelCmd::Switch(None));
@@ -5728,7 +5932,7 @@ fn key_panel(
                                 if ui
                                     .selectable_label(
                                         b.switch_layer.as_deref() == Some(l.name.as_str()),
-                                        &l.name,
+                                        crate::i18n::text(&l.name),
                                     )
                                     .clicked()
                                 {
@@ -5755,8 +5959,15 @@ fn key_panel(
             }
         });
     }
+    if let Some(actions) = combination_picker(ui, combo_id) {
+        cmd = Some(PanelCmd::Combination(actions));
+    }
     cmd
 }
+
+#[cfg(test)]
+#[path = "app_combination_tests.rs"]
+mod combination_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5787,7 +5998,8 @@ mod tests {
                 time: Some(time),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| out = nav.show(ui.ctx(), view));
+            let mut output = ctx.run_ui(input, |ui| out = nav.show(ui.ctx(), view));
+            output.textures_delta.clear(); // Headless tests have no renderer.
             out
         };
         assert_eq!(frame(&mut nav, 0.0, View::Page(Page::Home)).0, 1.0, "no fade at launch");

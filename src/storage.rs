@@ -18,6 +18,8 @@ pub enum PlayMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    /// Interface language: false = Simplified Chinese, true = English.
+    pub lang_en: bool,
     /// Video bitrate (kbps) in TV Play – the TV picture is unaffected.
     pub tv_bitrate: u32,
     /// Video bitrate (kbps) in PC Play, 0 = automatic.
@@ -74,6 +76,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            lang_en: false,
             tv_bitrate: 1000,
             pc_bitrate: 0,
             pc_high_quality: true,
@@ -294,6 +297,30 @@ mod tests {
             .unwrap()
             .contains("\"pcSmoothMotion\": true"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn interface_language_defaults_and_roundtrips_without_losing_old_settings() {
+        let dir = std::env::temp_dir().join(format!("xmouse-test-{}", uuid::Uuid::new_v4()));
+        let storage = Storage::new(dir.clone());
+        assert!(!storage.settings().lang_en, "new installations start in Chinese");
+        std::fs::write(dir.join("settings.json"),
+            r#"{"tvBitrate":1500,"lastProfile":"my-profile","lastConsole":"X","consolePlatform":"xbox"}"#).unwrap();
+        let original = storage.settings();
+        assert!(!original.lang_en, "older settings default to Chinese too");
+        assert_eq!(original.tv_bitrate, 1500);
+        assert_eq!(original.last_profile, "my-profile");
+        assert_eq!(original.last_console, "X");
+        for english in [true, false] {
+            let mut settings = original.clone();
+            settings.lang_en = english;
+            storage.save_settings(&settings);
+            assert_eq!(storage.settings(), settings);
+            let json: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+            assert_eq!(json["langEn"], english);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

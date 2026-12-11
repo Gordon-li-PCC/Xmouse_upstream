@@ -27,36 +27,27 @@ const CONSOLE: &str = "test-console-1";
 fn fake_exe() -> PathBuf {
     static EXE: OnceLock<PathBuf> = OnceLock::new();
     EXE.get_or_init(|| {
-        // target/<profile>/deps/plugin_host-<hash>.exe -> target/<profile>
-        let me = std::env::current_exe().expect("test program path");
-        let profile_dir = me.parent().and_then(Path::parent).expect("target profile folder");
-        let exe = profile_dir
-            .join("examples")
-            .join(format!("fake_plugin{}", std::env::consts::EXE_SUFFIX));
-        // Build only when it is missing or older than its source: a nested cargo run is slow.
-        let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fake_plugin.rs");
-        let fresh = match (modified(&exe), modified(&source)) {
-            (Some(built), Some(edited)) => built >= edited,
-            _ => false,
-        };
-        if !fresh {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let mut build = Command::new(cargo);
-            build
-                .args(["build", "--example", "fake_plugin", "--manifest-path"])
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"));
-            if profile_dir.file_name().is_some_and(|n| n == "release") {
-                build.arg("--release");
-            }
-            let built = build.status().map(|s| s.success()).unwrap_or(false);
-            assert!(
-                built && exe.is_file(),
-                "could not build the fake plugin (cargo build --example fake_plugin), expected at {}",
-                exe.display()
-            );
+        // Ask Cargo for the artifact path rather than assuming its build-directory layout.
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut build = Command::new(cargo);
+        build
+            .args(["build", "--locked", "--example", "fake_plugin", "--message-format=json", "--manifest-path"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"));
+        if std::env::current_exe().expect("test program path").ancestors()
+            .any(|p| p.file_name().is_some_and(|n| n == "release")) {
+            build.arg("--release");
         }
-        exe
+        let output = build.output().expect("build fake plugin");
+        assert!(output.status.success(), "could not build the fake plugin: {}",
+            String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| {
+            let artifact: Value = serde_json::from_str(line).ok()?;
+            if artifact["reason"] == "compiler-artifact" && artifact["target"]["name"] == "fake_plugin" {
+                artifact["executable"].as_str().map(PathBuf::from)
+            } else {
+                None
+            }
+        }).next().expect("Cargo did not report the fake plugin executable")
     })
     .clone()
 }
@@ -122,6 +113,7 @@ fn shared() -> Arc<Shared> {
         bindings: vec![Binding {
             input: "Space".into(),
             action: Action::A,
+            extra_actions: vec![],
             mode: BindMode::Hold,
             switch_layer: None,
             label: String::new(),

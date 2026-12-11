@@ -289,6 +289,23 @@ impl Auth {
         parse_xsts(&v)
     }
 
+    /// Xbox player name for the home card (adapted from XStreamPad 1.1.0).
+    pub async fn gamertag(&self) -> Result<String> {
+        let xs = self.authorize("http://xboxlive.com").await?;
+        let v: Value = self
+            .http
+            .get("https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag")
+            .header("Authorization", format!("XBL3.0 x={};{}", xs.uhs, xs.token))
+            .header("x-xbl-contract-version", "2")
+            .header("Accept", "application/json")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        parse_gamertag(&v)
+    }
+
     /// Token for the Xbox home streaming ("xhome") service, and the region host to use.
     pub async fn stream_token(&self) -> Result<StreamToken> {
         if let Some(s) = self.cache.lock().await.stream.clone() {
@@ -389,6 +406,42 @@ impl Auth {
         let w = self.authorize("http://xboxlive.com").await?;
         self.cache.lock().await.web = Some(w.clone());
         Ok((w.token, w.uhs))
+    }
+}
+
+fn parse_gamertag(v: &Value) -> Result<String> {
+    v["profileUsers"][0]["settings"]
+        .as_array()
+        .and_then(|settings| {
+            settings
+                .iter()
+                .find(|s| s["id"].as_str() == Some("Gamertag"))
+        })
+        .and_then(|setting| setting["value"].as_str())
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .context("Xbox did not return a gamertag")
+}
+
+#[cfg(test)]
+mod home_status_tests {
+    use super::*;
+
+    #[test]
+    fn gamertag_response_handles_missing_blank_and_unrelated_settings() {
+        let v = json!({"profileUsers": [{"settings": [
+            {"id": "Other", "value": "not the name"},
+            {"id": "Gamertag", "value": "玩家 · Ready🎮"}
+        ]}]});
+        assert_eq!(parse_gamertag(&v).unwrap(), "玩家 · Ready🎮");
+        for v in [
+            Value::Null,
+            json!({"profileUsers": []}),
+            json!({"profileUsers": [{"settings": [{"id": "Gamertag", "value": " "}]}]}),
+            json!({"profileUsers": [{"settings": [{"id": "Other", "value": "Other"}]}]}),
+        ] {
+            assert!(parse_gamertag(&v).is_err());
+        }
     }
 }
 
