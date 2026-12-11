@@ -112,3 +112,15 @@ Base: `85b0d697743f43a8451951f3205af855069d76c4`
   combination interactions and modal bounds are verified by egui input tests.
 - Used isolated demonstration settings. Real-console combination delivery has
   not been validated. The original project license and application version remain.
+
+## 2026-12-12 — Synchronize upstream copyright and attribution notice
+
+- Synchronized the full upstream LICENSE notice from commit
+  4faa9519609c7230d22b97f283e88f10a51e3ac0 (2026-12-10).
+- Retained the original project, author, repository, accessible-attribution
+  requirement and commercial-use written-permission notice.
+- Added the upstream Copyright & Attribution section to README.
+- The CC BY-NC-SA 4.0 legal text is unchanged. Only LICENSE, README and this
+  documentation log change in this Git commit; runtime code, dependencies,
+  versions, executables and existing archived packages are unchanged.
+
